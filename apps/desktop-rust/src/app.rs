@@ -2868,11 +2868,11 @@ impl App {
         let row_w = btn * 4.0 + play + gap * 4.0;
         let mut x = full.center().x - row_w * 0.5 + btn * 0.5;
 
-        if ui::transport_button(ui, &p, x, cy - 1.0, btn, Icon::Shuffle, 17.0, if self.shuffle { p.brand } else { p.text_dim }, "t-shuffle") {
+        if ui::transport_button(ui, &p, ui::TransportButton { centre: Pos2::new(x, cy - 1.0), box_size: btn, kind: Icon::Shuffle, size: 17.0, tint: if self.shuffle { p.brand } else { p.text_dim }, salt: "t-shuffle" }) {
             self.shuffle = !self.shuffle;
         }
         x += btn * 0.5 + gap + btn * 0.5;
-        if ui::transport_button(ui, &p, x, cy - 1.0, btn, Icon::Prev, 20.0, p.text, "t-prev") {
+        if ui::transport_button(ui, &p, ui::TransportButton { centre: Pos2::new(x, cy - 1.0), box_size: btn, kind: Icon::Prev, size: 20.0, tint: p.text, salt: "t-prev" }) {
             self.acts.push(Act::Prev);
         }
         x += btn * 0.5 + gap + play * 0.5;
@@ -2890,11 +2890,11 @@ impl App {
             self.acts.push(Act::TogglePlay);
         }
         x += play * 0.5 + gap + btn * 0.5;
-        if ui::transport_button(ui, &p, x, cy - 1.0, btn, Icon::Next, 20.0, p.text, "t-next") {
+        if ui::transport_button(ui, &p, ui::TransportButton { centre: Pos2::new(x, cy - 1.0), box_size: btn, kind: Icon::Next, size: 20.0, tint: p.text, salt: "t-next" }) {
             self.acts.push(Act::Next);
         }
         x += btn * 0.5 + gap + btn * 0.5;
-        if ui::transport_button(ui, &p, x, cy - 1.0, btn, Icon::Repeat, 17.0, if self.repeat { p.brand } else { p.text_dim }, "t-repeat") {
+        if ui::transport_button(ui, &p, ui::TransportButton { centre: Pos2::new(x, cy - 1.0), box_size: btn, kind: Icon::Repeat, size: 17.0, tint: if self.repeat { p.brand } else { p.text_dim }, salt: "t-repeat" }) {
             self.repeat = !self.repeat;
         }
 
@@ -2984,14 +2984,37 @@ impl App {
             let like_x = text_right + 20.0;
             let glyph = if liked { Icon::HeartFilled } else { Icon::Heart };
             let tint = if liked { p.brand } else { p.text_dim };
-            if ui::transport_button(ui, &p, like_x, cy, 32.0, glyph, 17.0, tint, "t-like") {
+            if ui::transport_button(
+                ui,
+                &p,
+                ui::TransportButton {
+                    centre: Pos2::new(like_x, cy),
+                    box_size: 32.0,
+                    kind: glyph,
+                    size: 17.0,
+                    tint,
+                    salt: "t-like",
+                },
+            ) {
                 self.acts.push(Act::Like(item.clone()));
             }
         }
 
         // ---- right: volume, queue, lyrics
         let right_edge = full.right() - 16.0;
-        if ui::transport_button(ui, &p, right_edge - 17.0, cy, 34.0, if self.store.settings.volume <= 0.001 { Icon::VolumeMute } else { Icon::Volume }, 17.0, p.text_dim, "t-vol") {
+        let muted = self.store.settings.volume <= 0.001;
+        if ui::transport_button(
+            ui,
+            &p,
+            ui::TransportButton {
+                centre: Pos2::new(right_edge - 17.0, cy),
+                box_size: 34.0,
+                kind: if muted { Icon::VolumeMute } else { Icon::Volume },
+                size: 17.0,
+                tint: p.text_dim,
+                salt: "t-vol",
+            },
+        ) {
             self.acts.push(Act::ToggleMute);
         }
         let slider_w = 84.0;
@@ -3007,11 +3030,11 @@ impl App {
             }
         });
         let mut rx = right_edge - 34.0 - slider_w - 30.0;
-        if ui::transport_button(ui, &p, rx, cy, 34.0, Icon::Queue, 17.0, if self.queue_open { p.brand } else { p.text_dim }, "t-queue") {
+        if ui::transport_button(ui, &p, ui::TransportButton { centre: Pos2::new(rx, cy), box_size: 34.0, kind: Icon::Queue, size: 17.0, tint: if self.queue_open { p.brand } else { p.text_dim }, salt: "t-queue" }) {
             self.queue_open = !self.queue_open;
         }
         rx -= 36.0;
-        if ui::transport_button(ui, &p, rx, cy, 34.0, Icon::Lyrics, 17.0, if self.lyrics_open { p.brand } else { p.text_dim }, "t-lyrics") {
+        if ui::transport_button(ui, &p, ui::TransportButton { centre: Pos2::new(rx, cy), box_size: 34.0, kind: Icon::Lyrics, size: 17.0, tint: if self.lyrics_open { p.brand } else { p.text_dim }, salt: "t-lyrics" }) {
             self.lyrics_open = !self.lyrics_open;
             if self.lyrics_open && self.lyrics.is_none() {
                 self.request_lyrics();

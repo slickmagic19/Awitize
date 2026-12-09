@@ -25,17 +25,18 @@ pub fn bold(size: f32) -> FontId {
 
 /// Circular icon hit target centred on an explicit point, so a row of buttons
 /// shares one optical baseline regardless of each glyph's own size.
-pub fn transport_button(
-    ui: &mut Ui,
-    palette: &Palette,
-    cx: f32,
-    cy: f32,
-    box_size: f32,
-    kind: Icon,
-    size: f32,
-    tint: Color32,
-    salt: &str,
-) -> bool {
+pub struct TransportButton<'a> {
+    pub centre: Pos2,
+    pub box_size: f32,
+    pub kind: Icon,
+    pub size: f32,
+    pub tint: Color32,
+    pub salt: &'a str,
+}
+
+pub fn transport_button(ui: &mut Ui, palette: &Palette, spec: TransportButton<'_>) -> bool {
+    let TransportButton { centre, box_size, kind, size, tint, salt } = spec;
+    let (cx, cy) = (centre.x, centre.y);
     let rect = Rect::from_center_size(Pos2::new(cx, cy), Vec2::splat(box_size));
     let resp = ui.interact(rect, ui.id().with(salt), Sense::click());
     if resp.hovered() {
