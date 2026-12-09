@@ -220,11 +220,6 @@ fn icon_name(icon: crate::ui::Icon) -> &'static str {
     crate::ui::icon_name(icon)
 }
 
-/// The update line's rect, when there is one to show.
-fn upd_bottom_from(top: f32, height: f32) -> Option<(f32, f32)> {
-    if height > 0.0 { Some((top - height, top)) } else { None }
-}
-
 /// Standard width of every floating menu.
 const MENU_W: f32 = 212.0;
 
@@ -407,6 +402,8 @@ pub struct App {
     max_start: Instant,
     max_step: u8,
     footer_h: f32,
+    footer_top: f32,
+    theme_top: f32,
     online: bool,
     last_probe: Instant,
 
@@ -503,6 +500,8 @@ impl App {
             max_start: Instant::now(),
             max_step: 0,
             footer_h: 100.0,
+            footer_top: 0.0,
+            theme_top: 0.0,
             online: true,
             last_probe: Instant::now(),
             toasts: Vec::new(),
@@ -2773,7 +2772,23 @@ impl App {
 
         let playlists = self.store.playlists();
         let panel = ui.max_rect();
-        let footer_h = 8.0 + 34.0 + 8.0 + if self.upd.label().is_some() { 30.0 } else { 0.0 } + 40.0;
+        // The footer is a stack of full-width rows with fixed heights and one
+        // gap, measured from the bottom of the panel upwards. Nothing is
+        // floated next to anything else, so a long profile name, the theme
+        // chip and the account menu can never land on top of each other.
+        let upd_label = self.upd.label();
+        let upd_h = if upd_label.is_some() { 30.0 } else { 0.0 };
+        const GAP: f32 = 6.0;
+        const PROFILE_H: f32 = 42.0;
+        const THEME_H: f32 = 30.0;
+        const SYNC_H: f32 = 40.0;
+        let footer_h = 8.0
+            + PROFILE_H
+            + GAP
+            + THEME_H
+            + if upd_h > 0.0 { GAP + upd_h } else { 0.0 }
+            + GAP
+            + SYNC_H;
         self.footer_h = footer_h;
         let list_h = (panel.bottom() - footer_h - ui.cursor().top()).max(80.0);
         ScrollArea::vertical().max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
@@ -2786,15 +2801,16 @@ impl App {
             }
             for pl in playlists {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
-                if resp.hovered() {
-                    ui.painter().rect_filled(rect, CornerRadius::same(6), p.bg_raise);
+                let lit = crate::motion::follow(ui.ctx(), resp.id.with("lit"), resp.hovered(), crate::motion::FAST);
+                if lit > 0.01 {
+                    ui.painter().rect_filled(rect, CornerRadius::same(6), p.bg_raise.gamma_multiply(lit));
                 }
                 ui.painter().text(
                     Pos2::new(rect.left() + 14.0, rect.center().y),
                     Align2::LEFT_CENTER,
                     ui::truncate(&pl.name, 26),
                     FontId::proportional(13.0),
-                    p.text_dim,
+                    p.text_dim.lerp_to_gamma(p.text, lit),
                 );
                 if resp.clicked() {
                     self.open_local_playlist(&pl.id);
@@ -2808,46 +2824,42 @@ impl App {
             }
         });
 
-        // Profile footer. Every row is placed from measured pixels rather than
-        // stacked by a layout, so the sync button, the update line, the theme
-        // chip and the profile can never creep into each other.
-        let upd_label = self.upd.label();
-        let upd_h = if upd_label.is_some() { 30.0 } else { 0.0 };
-        let footer_h = 8.0 + 34.0 + 8.0 + upd_h + 40.0;
-        self.footer_h = footer_h;
-
         let inner_left = panel.left() + 10.0;
         let inner_right = panel.right() - 10.0;
         let bottom = panel.bottom() - 8.0;
+        let row = |h: f32, top: f32| {
+            Rect::from_min_max(Pos2::new(inner_left, top - h), Pos2::new(inner_right, top))
+        };
+        let profile_row = row(PROFILE_H, bottom);
+        let theme_row = row(THEME_H, profile_row.top() - GAP);
+        let update_row = (upd_h > 0.0).then(|| row(upd_h, theme_row.top() - GAP));
+        let sync_row = row(SYNC_H, update_row.map(|r| r.top()).unwrap_or(theme_row.top()) - GAP);
 
-        let profile_row = Rect::from_min_max(
-            Pos2::new(inner_left, bottom - 34.0),
-            Pos2::new(inner_right, bottom),
-        );
-        let sync_bottom = profile_row.top() - 8.0;
-        let sync_row = Rect::from_min_max(
-            Pos2::new(inner_left, sync_bottom - 40.0),
-            Pos2::new(inner_right, sync_bottom),
-        );
-        let update_row = (upd_bottom_from(sync_row.top(), upd_h)).map(|(t, b)| {
-            Rect::from_min_max(Pos2::new(inner_left, t), Pos2::new(inner_right, b))
-        });
+        // Popovers anchor to these rows, so they always open just above the
+        // footer instead of drifting over it when its height changes.
+        self.footer_top = sync_row.top();
+        self.theme_top = theme_row.top();
 
         let painter = ui.painter().clone();
+        let menu_box = Rect::from_center_size(
+            Pos2::new(profile_row.right() - 16.0, profile_row.center().y),
+            Vec2::splat(32.0),
+        );
+        self.menu_btn = Some(menu_box);
 
         if let Some(profile) = self.store.active_profile().cloned() {
             let color = Color32::from_rgb(profile.color[0], profile.color[1], profile.color[2]);
             let chip = Rect::from_min_max(
-                Pos2::new(profile_row.left(), profile_row.top()),
-                Pos2::new((profile_row.left() + 190.0).min(profile_row.right()), profile_row.bottom()),
+                profile_row.min,
+                Pos2::new(menu_box.left() - 4.0, profile_row.bottom()),
             );
             let resp = ui.interact(chip, egui::Id::new("profile-chip"), Sense::click());
-            if resp.hovered() {
-                painter.rect_filled(chip.expand2(Vec2::new(2.0, 2.0)), CornerRadius::same(9), p.bg_raise);
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            let lit = crate::motion::follow(ui.ctx(), resp.id, resp.hovered(), crate::motion::FAST);
+            if lit > 0.01 {
+                painter.rect_filled(chip, CornerRadius::same(9), p.bg_raise.gamma_multiply(lit));
             }
             let face = Rect::from_center_size(
-                Pos2::new(chip.left() + 15.0, chip.center().y),
+                Pos2::new(chip.left() + 19.0, chip.center().y),
                 Vec2::splat(30.0),
             );
             let photo = profile.photo.as_ref().map(|f| self.dir.join("photos").join(f));
@@ -2868,56 +2880,40 @@ impl App {
                     );
                 }
             }
+            let text_x = face.right() + 10.0;
+            let room = ((chip.right() - text_x) / 6.6) as usize;
             painter.text(
-                Pos2::new(face.right() + 10.0, chip.center().y - 8.0),
+                Pos2::new(text_x, chip.center().y - 8.0),
                 Align2::LEFT_CENTER,
-                ui::truncate(&profile.name, 15),
-                FontId::proportional(13.0),
+                ui::truncate(&profile.name, room.clamp(6, 22)),
+                ui::bold(13.0),
                 p.text,
             );
             painter.text(
-                Pos2::new(face.right() + 10.0, chip.center().y + 8.0),
+                Pos2::new(text_x, chip.center().y + 8.0),
                 Align2::LEFT_CENTER,
                 "Switch profile",
-                FontId::proportional(11.0),
+                FontId::proportional(10.5),
                 p.text_dim,
             );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
             if resp.clicked() {
                 self.screen = Screen::Gate;
             }
         }
 
-        // theme chip and the menu button sit on the same line, right aligned
-        let menu_box = Rect::from_center_size(
-            Pos2::new(profile_row.right() - 16.0, profile_row.center().y),
-            Vec2::splat(32.0),
-        );
-        let theme_box = Rect::from_min_size(
-            Pos2::new(menu_box.left() - 104.0, profile_row.center().y - 13.0),
-            Vec2::new(96.0, 26.0),
-        );
-        self.theme_btn = Some(theme_box);
-        self.menu_btn = Some(menu_box);
-        let theme_resp = ui.interact(theme_box, egui::Id::new("theme-chip"), Sense::click());
-        let bg = if theme_resp.hovered() { p.bg_hover } else { Color32::TRANSPARENT };
-        painter.rect_filled(theme_box, CornerRadius::same(13), bg);
-        painter.circle_filled(Pos2::new(theme_box.left() + 13.0, theme_box.center().y), 6.0, p.brand);
-        painter.text(
-            Pos2::new(theme_box.left() + 26.0, theme_box.center().y),
-            Align2::LEFT_CENTER,
-            ui::truncate(self.theme.label(), 9),
-            FontId::proportional(11.5),
-            p.text_dim,
-        );
-        if theme_resp.clicked() {
-            self.theme_open = !self.theme_open;
-            self.menu_open = false;
-        }
-        if theme_resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
         let menu_resp = ui.interact(menu_box, egui::Id::new("account-menu-btn"), Sense::click());
-        let t = ui.ctx().animate_bool_with_time(menu_resp.id, menu_resp.hovered() || self.menu_open, 0.15);
+        let t = crate::motion::follow(
+            ui.ctx(),
+            menu_resp.id,
+            menu_resp.hovered() || self.menu_open,
+            crate::motion::FAST,
+        );
+        if t > 0.01 {
+            painter.circle_filled(menu_box.center(), 15.0, p.bg_hover.gamma_multiply(t));
+        }
         crate::icons::paint(
             &painter,
             "ellipsis",
@@ -2933,13 +2929,53 @@ impl App {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
+        // Theme row: its own full-width line, so the chip never crowds the
+        // profile name or the account menu.
+        self.theme_btn = Some(theme_row);
+        let theme_resp = ui.interact(theme_row, egui::Id::new("theme-chip"), Sense::click());
+        let tl = crate::motion::follow(
+            ui.ctx(),
+            theme_resp.id,
+            theme_resp.hovered() || self.theme_open,
+            crate::motion::FAST,
+        );
+        if tl > 0.01 {
+            painter.rect_filled(theme_row, CornerRadius::same(8), p.bg_hover.gamma_multiply(tl));
+        }
+        painter.circle_filled(Pos2::new(theme_row.left() + 14.0, theme_row.center().y), 5.0, p.brand);
+        painter.text(
+            Pos2::new(theme_row.left() + 28.0, theme_row.center().y),
+            Align2::LEFT_CENTER,
+            "Theme",
+            FontId::proportional(12.0),
+            p.text_dim.lerp_to_gamma(p.text, tl),
+        );
+        painter.text(
+            Pos2::new(theme_row.right() - 10.0, theme_row.center().y),
+            Align2::RIGHT_CENTER,
+            self.theme.label(),
+            ui::bold(12.0),
+            p.text.lerp_to_gamma(Color32::WHITE, tl * 0.2),
+        );
+        if theme_resp.clicked() {
+            self.theme_open = !self.theme_open;
+            self.menu_open = false;
+        }
+        if theme_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
         if let (Some(label), Some(row)) = (upd_label, update_row) {
             let actionable = self.upd.actionable();
             let resp = ui.interact(row, egui::Id::new("update-row"), Sense::click());
+            let hl = crate::motion::follow(ui.ctx(), resp.id, resp.hovered(), crate::motion::FAST);
+            if hl > 0.01 {
+                painter.rect_filled(row, CornerRadius::same(8), p.bg_hover.gamma_multiply(hl));
+            }
             let tint = if self.upd.error.is_some() { p.danger } else { p.brand_hover };
-            painter.circle_filled(Pos2::new(row.left() + 8.0, row.center().y), 3.0, tint);
+            painter.circle_filled(Pos2::new(row.left() + 10.0, row.center().y), 3.0, tint);
             painter.text(
-                Pos2::new(row.left() + 18.0, row.center().y),
+                Pos2::new(row.left() + 20.0, row.center().y),
                 Align2::LEFT_CENTER,
                 ui::truncate(&label, 30),
                 FontId::proportional(11.5),
@@ -2969,11 +3005,12 @@ impl App {
 
         let sync_resp = ui.interact(sync_row, egui::Id::new("sync-phone"), Sense::click());
         let hovered = sync_resp.hovered();
-        painter.rect_filled(sync_row, CornerRadius::same(10), if hovered { p.bg_hover } else { Color32::TRANSPARENT });
+        let sl = crate::motion::follow(ui.ctx(), sync_resp.id, hovered, crate::motion::FAST);
+        painter.rect_filled(sync_row, CornerRadius::same(10), p.bg_hover.gamma_multiply(sl));
         painter.rect_stroke(
             sync_row,
             CornerRadius::same(10),
-            Stroke::new(1.0_f32, if hovered { p.brand } else { p.border }),
+            Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.brand, sl)),
             egui::StrokeKind::Middle,
         );
         crate::icons::paint(
@@ -2988,7 +3025,7 @@ impl App {
             Align2::LEFT_CENTER,
             "Sync with phone",
             FontId::proportional(13.0),
-            if hovered { p.text } else { p.text_dim },
+            p.text_dim.lerp_to_gamma(p.text, sl),
         );
         if hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -3974,11 +4011,9 @@ impl App {
             + profile_rows.len() as f32 * row_h
             + (profile_rows.len() as f32 - 1.0) * 2.0;
 
+        let above_footer = ctx.screen_rect().bottom() - self.footer_top + 6.0;
         let shown = egui::Area::new(egui::Id::new("account-menu"))
-            .anchor(
-                Align2::LEFT_BOTTOM,
-                Vec2::new(12.0, -(self.footer_h + 6.0)),
-            )
+            .anchor(Align2::LEFT_BOTTOM, Vec2::new(12.0, -above_footer))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 Frame::new()
@@ -4093,8 +4128,9 @@ impl App {
         }
         let p = self.palette();
         let mut close = false;
+        let above_theme = ctx.screen_rect().bottom() - self.theme_top + 6.0;
         let shown = egui::Area::new(egui::Id::new("theme-picker"))
-            .anchor(Align2::LEFT_BOTTOM, Vec2::new(14.0, -(self.footer_h + 54.0)))
+            .anchor(Align2::LEFT_BOTTOM, Vec2::new(14.0, -above_theme))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 Frame::new()
@@ -5104,7 +5140,7 @@ mod chrome_tests {
         let popup = Rect::from_min_size(pos2(200.0, 200.0), Vec2::new(210.0, 240.0));
         let anchor = Rect::from_min_size(pos2(380.0, 170.0), Vec2::new(28.0, 28.0));
         let keep = [popup, anchor];
-        ctx.run(press_at(pos2(640.0, 400.0)), |ctx| {
+        let _ = ctx.run(press_at(pos2(640.0, 400.0)), |ctx| {
             assert!(clicked_outside(ctx, &keep), "a press elsewhere must dismiss");
         });
         let inside = Rect::from_min_size(pos2(210.0, 210.0), Vec2::new(4.0, 4.0));
@@ -5118,23 +5154,15 @@ mod chrome_tests {
             pressed: true,
             modifiers: egui::Modifiers::default(),
         });
-        ctx.run(input, |ctx| {
+        let _ = ctx.run(input, |ctx| {
             assert!(!clicked_outside(ctx, &keep_inside), "a press inside must not dismiss");
         });
         let ctx = egui::Context::default();
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             assert!(!clicked_outside(ctx, &keep), "no press, no dismissal");
         });
     }
 
-    #[test]
-    fn footer_rows_never_survive_a_queued_update_line() {
-        // The update line is placed directly above the sync row; both exist
-        // only when there is something to show.
-        assert_eq!(upd_bottom_from(700.0, 0.0), None);
-        let (top, bottom) = upd_bottom_from(700.0, 30.0).unwrap();
-        assert_eq!((top, bottom), (670.0, 700.0));
-    }
 }
 
 #[cfg(test)]
