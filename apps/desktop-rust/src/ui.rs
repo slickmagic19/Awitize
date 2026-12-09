@@ -25,15 +25,36 @@ pub fn bold(size: f32) -> FontId {
 
 // ---------------------------------------------------------------- artwork
 
+/// Artwork never needs more than the largest place it is drawn (lyrics focus,
+/// ~380 px), so textures are capped and the cache is a bounded LRU: browsing
+/// shelves used to keep every cover ever seen resident as a full-size RGBA
+/// texture, which is what made the app's working set climb without limit.
+const ART_PX: u32 = 384;
+const ART_CACHE: usize = 64;
+
+pub fn http() -> &'static reqwest::blocking::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .expect("http client")
+    })
+}
+
 #[derive(Default)]
 pub struct Art {
     textures: HashMap<String, Option<TextureHandle>>,
     pending: HashSet<String>,
+    used: HashMap<String, u64>,
+    frame: u64,
+    bytes: usize,
 }
 
 impl Art {
     pub fn texture(&mut self, ctx: &egui::Context, jobs: &Jobs, url: Option<&str>) -> Option<TextureHandle> {
         let url = url.filter(|u| !u.is_empty())?;
+        self.used.insert(url.to_string(), self.frame);
         if let Some(hit) = self.textures.get(url) {
             return hit.clone();
         }
@@ -42,14 +63,7 @@ impl Art {
             let url_owned = url.to_string();
             let ctx = ctx.clone();
             jobs.spawn(move |tx| {
-                let client = reqwest::blocking::Client::builder()
-                    .timeout(std::time::Duration::from_secs(20))
-                    .build();
-                let bytes = client
-                    .ok()
-                    .and_then(|c| c.get(&url_owned).send().ok())
-                    .and_then(|r| r.bytes().ok())
-                    .map(|b| b.to_vec());
+                let bytes = http().get(&url_owned).send().ok().and_then(|r| r.bytes().ok()).map(|b| b.to_vec());
                 if let Some(bytes) = bytes {
                     let ctx = ctx.clone();
                     ctx.request_repaint();
@@ -60,15 +74,54 @@ impl Art {
         None
     }
 
+    /// Once a frame: ages the cache and frees the least recently drawn covers.
+    pub fn tick(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+        if !self.frame.is_multiple_of(120) || self.textures.len() <= ART_CACHE {
+            return;
+        }
+        self.evict();
+    }
+
+    fn evict(&mut self) {
+        if self.textures.len() <= ART_CACHE {
+            return;
+        }
+        let mut order: Vec<(String, u64)> = self.used.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        order.sort_by_key(|(_, stamp)| *stamp);
+        let excess = self.textures.len() - ART_CACHE;
+        for (url, _) in order.into_iter().take(excess) {
+            if let Some(Some(tex)) = self.textures.remove(&url) {
+                let [w, h] = tex.size();
+                self.bytes = self.bytes.saturating_sub(w * h * 4);
+            }
+            self.used.remove(&url);
+        }
+    }
+
+    /// `(cached covers, megabytes of RGBA they hold)` — reported by the diag trace.
+    pub fn stats(&self) -> (usize, f64) {
+        (self.textures.len(), self.bytes as f64 / (1024.0 * 1024.0))
+    }
+
     pub fn insert(&mut self, ctx: &egui::Context, url: &str, bytes: &[u8]) {
         self.pending.remove(url);
         let tex = image::load_from_memory(bytes).ok().map(|img| {
+            let img = if img.width().max(img.height()) > ART_PX {
+                img.thumbnail(ART_PX, ART_PX)
+            } else {
+                img
+            };
             let rgba = img.to_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];
+            self.bytes = self.bytes.saturating_add(size[0] * size[1] * 4);
             let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
             ctx.load_texture(url, image, TextureOptions::LINEAR)
         });
         self.textures.insert(url.to_string(), tex);
+        if self.textures.len() > ART_CACHE {
+            self.evict();
+        }
     }
 }
 
@@ -107,6 +160,8 @@ pub fn art_square(ui: &mut Ui, art: &mut Art, palette: &Palette, jobs: &Jobs, sp
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     ChevronRight,
+    Close,
+    Phone,
     Play,
     Pause,
     Prev,
@@ -303,6 +358,18 @@ pub fn icon(ui: &mut Ui, kind: Icon, size: f32, color: Color32) -> Response {
             p.line_segment([Pos2::new(c.x + r * 0.3, c.y - r * 0.45), Pos2::new(c.x - r * 0.3, c.y)], stroke);
             p.line_segment([Pos2::new(c.x - r * 0.3, c.y), Pos2::new(c.x + r * 0.3, c.y + r * 0.45)], stroke);
         }
+        Icon::Close => {
+            p.line_segment([Pos2::new(c.x - r * 0.32, c.y - r * 0.32), Pos2::new(c.x + r * 0.32, c.y + r * 0.32)], stroke);
+            p.line_segment([Pos2::new(c.x + r * 0.32, c.y - r * 0.32), Pos2::new(c.x - r * 0.32, c.y + r * 0.32)], stroke);
+        }
+        Icon::Phone => {
+            let body = Rect::from_center_size(c, Vec2::new(r * 0.86, r * 1.4));
+            p.rect_stroke(body, CornerRadius::same(3), stroke, egui::StrokeKind::Middle);
+            p.line_segment(
+                [Pos2::new(c.x - r * 0.14, body.bottom() - r * 0.16), Pos2::new(c.x + r * 0.14, body.bottom() - r * 0.16)],
+                stroke,
+            );
+        }
         Icon::ChevronRight => {
             p.line_segment([Pos2::new(c.x - r * 0.3, c.y - r * 0.45), Pos2::new(c.x + r * 0.3, c.y)], stroke);
             p.line_segment([Pos2::new(c.x + r * 0.3, c.y), Pos2::new(c.x - r * 0.3, c.y + r * 0.45)], stroke);
@@ -360,6 +427,29 @@ pub fn icon_button(ui: &mut Ui, palette: &Palette, kind: Icon, size: f32, tint: 
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let _ = palette;
+    resp
+}
+
+pub fn mini_button(ui: &mut Ui, palette: &Palette, label: &str, primary: bool) -> Response {
+    let font = bold(13.0);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), palette.text);
+    let size = Vec2::new(galley.size().x + 28.0, 34.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let (fill, stroke, text) = if primary {
+        let fill = if resp.hovered() { palette.brand_hover } else { palette.brand };
+        (fill, Stroke::NONE, Color32::WHITE)
+    } else {
+        let fill = if resp.hovered() { palette.bg_hover } else { Color32::TRANSPARENT };
+        (fill, Stroke::new(1.0_f32, palette.border), palette.text)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    if stroke != Stroke::NONE {
+        ui.painter().rect_stroke(rect, CornerRadius::same(8), stroke, egui::StrokeKind::Middle);
+    }
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, font, text);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     resp
 }
 

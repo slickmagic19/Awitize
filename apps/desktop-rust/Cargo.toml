@@ -1,6 +1,6 @@
 [package]
 name = "awitize-desktop"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Awitize — native Rust desktop player for YouTube Music"
 license = "MIT"
@@ -19,12 +19,17 @@ serde_json = "1"
 rodio = { version = "0.21", default-features = false, features = ["playback", "mp4", "mp3"] }
 rand = "0.9"
 directories = "6"
+qrcode = { version = "0.15.0", default-features = false }
+if-addrs = "0.16.0"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 
 [profile.release]
-opt-level = 2
-lto = "thin"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 strip = true

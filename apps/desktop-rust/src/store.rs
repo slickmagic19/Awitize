@@ -102,6 +102,15 @@ pub struct Store {
     pub settings: Settings,
 }
 
+pub fn new_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let salt: u32 = rand::random();
+    format!("pl{nanos:x}{salt:04x}")
+}
+
 pub fn default_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("AWITIZE_DATA_DIR") {
         return PathBuf::from(dir);

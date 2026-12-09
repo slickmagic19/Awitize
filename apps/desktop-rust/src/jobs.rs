@@ -24,6 +24,11 @@ pub enum Msg {
     Online(bool),
     Artwork { url: String, bytes: Vec<u8> },
     Because { artist: String, items: Vec<Item> },
+    SyncAsk(crate::sync::Ask),
+    SyncEvent(crate::sync::SyncEvent),
+    Update(Result<crate::updater::UpdateInfo, String>),
+    UpdateProgress { received: u64, total: u64 },
+    UpdateReady(Result<std::path::PathBuf, String>),
 }
 
 pub struct Jobs {
@@ -49,6 +54,10 @@ impl Jobs {
     {
         let tx = self.tx.clone();
         std::thread::spawn(move || f(&tx));
+    }
+
+    pub fn sender(&self) -> Sender<Msg> {
+        self.tx.clone()
     }
 
     pub fn drain(&self) -> Vec<Msg> {

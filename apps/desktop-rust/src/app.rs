@@ -19,6 +19,61 @@ use crate::store::Store;
 use crate::theme::{self, Palette, ThemeId};
 use crate::ui::{self, Art, Icon, RowState};
 
+fn qr_matrix(text: &str) -> Option<Vec<Vec<bool>>> {
+    let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
+    let width = code.width();
+    let mut rows = vec![vec![false; width]; width];
+    for (y, row) in rows.iter_mut().enumerate() {
+        for (x, cell) in row.iter_mut().enumerate() {
+            *cell = code[(x, y)] == qrcode::Color::Dark;
+        }
+    }
+    Some(rows)
+}
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum SyncPhase {
+    Idle,
+    Starting,
+    Waiting,
+    Linked,
+    Error,
+}
+
+#[derive(Default)]
+pub struct UpdateState {
+    pub info: Option<crate::updater::UpdateInfo>,
+    pub checking: bool,
+    pub error: Option<String>,
+    pub received: u64,
+    pub total: u64,
+    pub ready: Option<std::path::PathBuf>,
+}
+
+impl UpdateState {
+    fn label(&self) -> Option<String> {
+        if let Some(err) = &self.error {
+            return Some(format!("Update failed — {err}"));
+        }
+        let info = self.info.as_ref()?;
+        if self.ready.is_some() {
+            return Some(format!("Restart to update to {}", info.version));
+        }
+        if self.total > 0 && self.received < self.total {
+            let pct = (self.received as f64 / self.total as f64 * 100.0).round() as u32;
+            return Some(format!("Downloading update… {pct}%"));
+        }
+        if self.checking {
+            return Some("Checking for updates…".to_string());
+        }
+        info.update.then(|| format!("Update {} available", info.version))
+    }
+
+    fn actionable(&self) -> bool {
+        self.ready.is_some() || self.info.as_ref().map(|i| i.update).unwrap_or(false) || self.error.is_some()
+    }
+}
+
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum Screen {
     Gate,
@@ -233,6 +288,15 @@ pub struct App {
     gate_focus: bool,
     theme: ThemeId,
     theme_open: bool,
+    sync_open: bool,
+    sync_phase: SyncPhase,
+    sync_session: Option<crate::sync::SyncSession>,
+    sync_qr: Option<Vec<Vec<bool>>>,
+    sync_stats: Option<crate::sync::SyncStats>,
+    sync_sender: String,
+    sync_err: String,
+    upd: UpdateState,
+    upd_checked: bool,
     maximise_pending: bool,
 
     acts: Vec<Act>,
@@ -304,6 +368,15 @@ impl App {
             gate_focus: false,
             theme,
             theme_open: false,
+            sync_open: false,
+            sync_phase: SyncPhase::Idle,
+            sync_session: None,
+            sync_qr: None,
+            sync_stats: None,
+            sync_sender: String::new(),
+            sync_err: String::new(),
+            upd: UpdateState::default(),
+            upd_checked: false,
             maximise_pending: true,
             acts: Vec::new(),
             last_tick: Instant::now(),
@@ -867,7 +940,393 @@ impl App {
                 Msg::Because { artist, items } => {
                     self.because = Some((artist, items));
                 }
+                Msg::SyncAsk(ask) => {
+                    self.answer_sync(ask);
+                    ctx.request_repaint();
+                }
+                Msg::SyncEvent(ev) => self.sync_event(ev),
+                Msg::Update(res) => {
+                    self.upd.checking = false;
+                    match res {
+                        Ok(info) => {
+                            if info.update {
+                                self.upd.error = None;
+                            }
+                            self.upd.info = Some(info);
+                        }
+                        Err(e) => self.upd.error = Some(e),
+                    }
+                }
+                Msg::UpdateProgress { received, total } => {
+                    self.upd.received = received;
+                    self.upd.total = total;
+                    ctx.request_repaint();
+                }
+                Msg::UpdateReady(res) => match res {
+                    Ok(path) => {
+                        self.upd.ready = Some(path);
+                        self.apply_update();
+                    }
+                    Err(e) => self.upd.error = Some(e),
+                },
             }
+        }
+    }
+
+    // ------------------------------------------------------------ phone sync
+
+    fn answer_sync(&mut self, ask: crate::sync::Ask) {
+        match ask {
+            crate::sync::Ask::Snapshot(reply) => {
+                let name = self
+                    .store
+                    .active_profile()
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| "Guest".to_string());
+                let data = self.store.active_profile().map(|p| p.data.clone()).unwrap_or_default();
+                let _ = reply.send(crate::sync::build_snapshot(&name, &data));
+            }
+            crate::sync::Ask::Merge(snapshot, reply) => {
+                let stats = match self.store.active_profile_mut() {
+                    Some(profile) => crate::sync::merge_incoming(&mut profile.data, &snapshot),
+                    None => crate::sync::SyncStats::default(),
+                };
+                let _ = self.store.save(&self.dir);
+                let _ = reply.send(stats);
+            }
+        }
+    }
+
+    fn sync_event(&mut self, ev: crate::sync::SyncEvent) {
+        match ev {
+            crate::sync::SyncEvent::Linked | crate::sync::SyncEvent::Pulled => {
+                self.sync_phase = SyncPhase::Linked
+            }
+            crate::sync::SyncEvent::Merged { stats, sender } => {
+                self.sync_phase = SyncPhase::Linked;
+                self.sync_sender = sender.unwrap_or_default();
+                if stats.any() {
+                    self.info(format!("Synced — {}", stats.summary()));
+                } else {
+                    self.info("Phone already in sync.");
+                }
+                self.sync_stats = Some(stats);
+            }
+            crate::sync::SyncEvent::Expired => {
+                self.sync_session = None;
+                self.sync_qr = None;
+                if self.sync_open {
+                    self.sync_err = "Pairing expired — start it again from Sync with phone.".to_string();
+                    self.sync_phase = SyncPhase::Error;
+                } else {
+                    self.sync_phase = SyncPhase::Idle;
+                }
+            }
+            crate::sync::SyncEvent::Error(msg) => {
+                self.sync_err = msg;
+                self.sync_phase = SyncPhase::Error;
+            }
+        }
+    }
+
+    fn open_sync(&mut self) {
+        if self.sync_session.is_some() {
+            return;
+        }
+        self.sync_phase = SyncPhase::Starting;
+        self.sync_stats = None;
+        self.sync_sender.clear();
+        self.sync_err.clear();
+        let name = self
+            .store
+            .active_profile()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Guest".to_string());
+        let tx = self.jobs.sender();
+        let ev = self.jobs.sender();
+        match crate::sync::start(
+            format!("{name} · Awitize"),
+            move |ask| {
+                let _ = tx.send(Msg::SyncAsk(ask));
+            },
+            move |event| {
+                let _ = ev.send(Msg::SyncEvent(event));
+            },
+        ) {
+            Ok(session) => {
+                self.sync_qr = qr_matrix(&session.json);
+                self.sync_session = Some(session);
+                self.sync_phase = SyncPhase::Waiting;
+            }
+            Err(e) => {
+                self.sync_err = e;
+                self.sync_phase = SyncPhase::Error;
+            }
+        }
+    }
+
+    fn close_sync(&mut self) {
+        if let Some(session) = self.sync_session.take() {
+            session.stop();
+        }
+        self.sync_open = false;
+        self.sync_phase = SyncPhase::Idle;
+        self.sync_qr = None;
+    }
+
+    // ------------------------------------------------------------ self-update
+
+    fn check_updates(&mut self) {
+        if self.upd_checked {
+            return;
+        }
+        self.upd_checked = true;
+        self.upd.checking = true;
+        self.jobs.spawn(|tx| {
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+            let res = crate::updater::check(false);
+            let _ = tx.send(Msg::Update(res));
+        });
+    }
+
+    fn download_update(&mut self) {
+        let Some(info) = self.upd.info.clone() else { return };
+        self.upd.error = None;
+        self.upd.ready = None;
+        self.jobs.spawn(move |tx| {
+            let res = crate::updater::download(&info, |received, total| {
+                let _ = tx.send(Msg::UpdateProgress { received, total });
+            });
+            let _ = tx.send(Msg::UpdateReady(res));
+        });
+    }
+
+    fn apply_update(&mut self) {
+        let (Some(path), Some(info)) = (self.upd.ready.clone(), self.upd.info.clone()) else { return };
+        let Some(target) = info.replace_target.clone() else {
+            self.upd.error = Some("keep the exe named Awitize-x.y.z-win.exe to enable updates".to_string());
+            return;
+        };
+        if let Err(e) = crate::updater::write_marker(&path, &target) {
+            self.upd.error = Some(e);
+            return;
+        }
+        match std::process::Command::new(&path).spawn() {
+            Ok(_) => std::process::exit(0),
+            Err(e) => {
+                crate::updater::clear_marker();
+                self.upd.error = Some(format!("failed to launch update: {e}"));
+            }
+        }
+    }
+
+    fn sync_modal(&mut self, ctx: &egui::Context) {
+        if !self.sync_open {
+            return;
+        }
+        let p = self.palette();
+        let screen = ctx.screen_rect();
+        let mut close = false;
+        egui::Area::new(egui::Id::new("sync-veil"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(190));
+                if resp.clicked() {
+                    close = true;
+                }
+                resp.on_hover_cursor(egui::CursorIcon::Default);
+            });
+
+        egui::Area::new(egui::Id::new("sync-panel"))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(p.elev)
+                    .corner_radius(CornerRadius::same(14))
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .inner_margin(Margin::symmetric(18, 18))
+                    .show(ui, |ui| {
+                        ui.set_width(380.0);
+                        ui.horizontal(|ui| {
+                            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                            let mut icon_ui = ui.new_child(egui::UiBuilder::new().max_rect(icon_rect));
+                            ui::icon(&mut icon_ui, Icon::Phone, 17.0, p.brand);
+                            ui.label(RichText::new("Sync with phone").font(ui::bold(15.0)).color(p.text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui::icon_button(ui, &p, Icon::Close, 15.0, p.text_dim).clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+
+                        match self.sync_phase {
+                            SyncPhase::Starting => {
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(RichText::new("Preparing pairing…").size(13.0).color(p.text_dim));
+                                });
+                            }
+                            SyncPhase::Error => {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(&self.sync_err).size(13.0).color(p.danger));
+                                ui.add_space(4.0);
+                                let retry = ui::mini_button(ui, &p, "Try again", true).clicked();
+                                if retry {
+                                    self.close_sync();
+                                    self.sync_open = true;
+                                    self.open_sync();
+                                }
+                            }
+                            SyncPhase::Waiting | SyncPhase::Linked => {
+                                if let Some(rows) = self.sync_qr.clone() {
+                                    ui.add_space(10.0);
+                                    let n = rows.len();
+                                    let quiet = 2.0_f32;
+                                    let cell = 246.0 / (n as f32 + quiet * 2.0);
+                                    let side = cell * n as f32 + quiet * cell * 2.0;
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(Vec2::splat(side + 20.0), Sense::hover());
+                                    let centre = rect.center();
+                                    let qr = Rect::from_center_size(centre, Vec2::splat(side + 20.0));
+                                    ui.painter().rect_filled(qr, CornerRadius::same(12), Color32::WHITE);
+                                    let origin = Pos2::new(
+                                        centre.x - cell * n as f32 * 0.5,
+                                        centre.y - cell * n as f32 * 0.5,
+                                    );
+                                    let ink = Color32::from_rgb(0x0B, 0x10, 0x20);
+                                    for (y, row) in rows.iter().enumerate() {
+                                        for (x, dark) in row.iter().enumerate() {
+                                            if !dark {
+                                                continue;
+                                            }
+                                            let min = Pos2::new(origin.x + x as f32 * cell, origin.y + y as f32 * cell);
+                                            ui.painter().rect_filled(
+                                                Rect::from_min_size(min, Vec2::splat(cell + 0.4)),
+                                                CornerRadius::ZERO,
+                                                ink,
+                                            );
+                                        }
+                                    }
+                                }
+                                ui.add_space(10.0);
+                                if self.sync_phase == SyncPhase::Linked {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space((380.0 - 140.0) * 0.5);
+                                        ui.label(RichText::new("●").size(11.0).color(p.brand));
+                                        ui.label(RichText::new("Phone connected").font(ui::bold(13.0)).color(p.text));
+                                    });
+                                } else {
+                                    ui.label(
+                                        RichText::new("Open Awitize on Android → Sync → scan this code")
+                                            .size(13.0)
+                                            .color(p.text_dim),
+                                    );
+                                }
+                                if let Some(session) = &self.sync_session {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Phone and PC must be on the same Wi-Fi · This PC: {}:{}",
+                                            session.host, session.port
+                                        ))
+                                        .size(12.0)
+                                        .color(p.text_dim),
+                                    );
+                                    if session.ips.len() > 1 {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "If the scan fails, another address on this PC: {}",
+                                                session.ips[1..].join(", ")
+                                            ))
+                                            .size(12.0)
+                                            .color(p.text_dim),
+                                        );
+                                    }
+                                }
+                                if self.sync_phase == SyncPhase::Waiting {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "If Windows asks whether to allow Awitize through the firewall, click Allow — pairing needs it.",
+                                        )
+                                        .size(12.0)
+                                        .color(p.text_dim),
+                                    );
+                                }
+                            }
+                            SyncPhase::Idle => {}
+                        }
+
+                        if let Some(stats) = self.sync_stats.clone() {
+                            ui.add_space(10.0);
+                            Frame::new()
+                                .fill(p.bg_raise)
+                                .corner_radius(CornerRadius::same(10))
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let who = if self.sync_sender.is_empty() {
+                                        "phone".to_string()
+                                    } else {
+                                        format!("{}'s phone", self.sync_sender)
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("RECEIVED FROM {}", who.to_uppercase()))
+                                            .font(ui::bold(11.0))
+                                            .color(p.text_dim),
+                                    );
+                                    ui.add_space(4.0);
+                                    let rows = [
+                                        (stats.likes_added, "liked songs"),
+                                        (stats.playlists_added, "new playlists"),
+                                        (stats.playlists_merged, "playlists updated"),
+                                        (stats.tracks_added, "playlist tracks"),
+                                        (stats.plays_added, "listens"),
+                                    ];
+                                    for (n, label) in rows {
+                                        if n > 0 {
+                                            ui.label(
+                                                RichText::new(format!("+{n} {label}"))
+                                                    .size(13.0)
+                                                    .color(p.text),
+                                            );
+                                        }
+                                    }
+                                    if !stats.any() {
+                                        ui.label(
+                                            RichText::new("Already in sync — nothing new.")
+                                                .size(13.0)
+                                                .color(p.text_dim),
+                                        );
+                                    }
+                                });
+                        }
+
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(
+                                "Sync only adds — nothing on either device is ever deleted. Downloads stay on the device that made them.",
+                            )
+                            .size(12.0)
+                            .color(p.text_dim),
+                        );
+                        ui.add_space(8.0);
+                        if ui::mini_button(ui, &p, "Done", false).clicked() {
+                            close = true;
+                        }
+                    });
+            });
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close = true;
+        }
+        if close {
+            self.close_sync();
         }
     }
 
@@ -892,6 +1351,8 @@ impl App {
             "queue": self.queue.len(),
             "detail": self.detail.as_ref().map(|d| (d.title.clone(), d.tracks.len())),
             "offline": self.offline.len(),
+            "art": self.art.stats().0,
+            "art_mb": (self.art.stats().1 * 10.0).round() / 10.0,
             "theme": self.theme.key(),
             "stage": self.smoke.as_ref().map(|s| s.stage),
             "saving": self.saving.clone(),
@@ -1402,6 +1863,19 @@ impl App {
             }
             28 if reach(1500) => {
                 self.request_shot(ctx, "15-amoled");
+                self.acts.push(Act::SetTheme(ThemeId::Awitize));
+                state.stage = 29;
+                state.mark = Instant::now();
+            }
+            29 if reach(1500) => {
+                self.sync_open = true;
+                self.open_sync();
+                state.stage = 30;
+                state.mark = Instant::now();
+            }
+            30 if reach(2500) => {
+                self.request_shot(ctx, "16-sync");
+                self.close_sync();
                 state.stage = 15;
                 state.mark = Instant::now();
             }
@@ -1675,7 +2149,7 @@ impl App {
 
         let playlists = self.store.playlists();
         let panel = ui.max_rect();
-        let footer_h = 58.0;
+        let footer_h = 58.0 + 46.0 + if self.upd.label().is_some() { 28.0 } else { 0.0 };
         let list_h = (panel.bottom() - footer_h - ui.cursor().top()).max(80.0);
         ScrollArea::vertical().max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
             if playlists.is_empty() {
@@ -1766,6 +2240,71 @@ impl App {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                 });
+            });
+            if let Some(label) = self.upd.label() {
+                let actionable = self.upd.actionable();
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width() - 24.0, 24.0), Sense::click());
+                let tint = if self.upd.error.is_some() { p.danger } else { p.brand_hover };
+                ui.painter().circle_filled(Pos2::new(rect.left() + 8.0, rect.center().y), 3.0, tint);
+                ui.painter().text(
+                    Pos2::new(rect.left() + 18.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    ui::truncate(&label, 30),
+                    FontId::proportional(11.5),
+                    if actionable { p.text } else { p.text_dim },
+                );
+                if actionable && resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.hovered() {
+                    if let Some(info) = &self.upd.info {
+                        if !info.notes.is_empty() {
+                            let notes = info.notes.clone();
+                            resp.clone().on_hover_text(notes);
+                        }
+                    }
+                }
+                if actionable && resp.clicked() {
+                    if self.upd.ready.is_some() {
+                        self.apply_update();
+                    } else if self.upd.error.is_some() {
+                        self.upd.error = None;
+                        self.download_update();
+                    } else {
+                        self.download_update();
+                    }
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width() - 14.0, 36.0), Sense::click());
+                let hovered = resp.hovered();
+                ui.painter().rect_filled(rect, CornerRadius::same(10), if hovered { p.bg_hover } else { Color32::TRANSPARENT });
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(10),
+                    Stroke::new(1.0_f32, if hovered { p.brand } else { p.border }),
+                    egui::StrokeKind::Middle,
+                );
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                    Pos2::new(rect.left() + 12.0, rect.top()),
+                    Vec2::new(20.0, 36.0),
+                )));
+                ui::icon(&mut child, Icon::Phone, 16.0, p.brand);
+                ui.painter().text(
+                    Pos2::new(rect.left() + 40.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "Sync with phone",
+                    FontId::proportional(13.0),
+                    if hovered { p.text } else { p.text_dim },
+                );
+                if hovered {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    self.sync_open = true;
+                    self.open_sync();
+                }
             });
             ui.add_space(8.0);
         });
@@ -1874,7 +2413,8 @@ impl App {
                     .color(p.text_dim),
             );
 
-            if let Some(ex) = self.explore.clone() {
+            let explore = self.explore.take();
+            if let Some(ex) = &explore {
                 if !ex.moods.is_empty() {
                     ui.add_space(3.0);
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -1892,27 +2432,30 @@ impl App {
             }
 
             // Quick picks: the strongest signal we have, else trending.
-            let quick = self
-                .because
+            let because = self.because.take();
+            let quick: &[crate::model::Item] = because
                 .as_ref()
-                .map(|(_, items)| items.clone())
+                .map(|(_, items)| items.as_slice())
                 .filter(|v| !v.is_empty())
-                .or_else(|| self.explore.as_ref().map(|e| e.trending.clone()))
-                .unwrap_or_default();
+                .or_else(|| explore.as_ref().map(|e| e.trending.as_slice()))
+                .unwrap_or(&[]);
             if !quick.is_empty() {
-                let title = match &self.because {
+                let title = match &because {
                     Some((artist, _)) => format!("Because you like {artist}"),
                     None => "Quick picks".to_string(),
                 };
                 ui::section_header(ui, &p, &title, None);
-                self.card_grid(ui, &quick);
+                self.card_grid(ui, quick);
             }
-            if let Some(ex) = self.explore.clone() {
+            self.because = because;
+            if let Some(ex) = &explore {
                 self.shelf(ui, "Trending now", "What the charts are playing", &ex.trending, false);
                 self.shelf(ui, "New releases", "Fresh albums this week", &ex.new_releases, false);
                 self.shelf(ui, "New videos", "Music videos just out", &ex.new_videos, false);
                 self.shelf(ui, "Artists to explore", "Trending artists right now", &ex.chart_artists, false);
-            } else if self.explore_loading {
+            }
+            self.explore = explore;
+            if self.explore.is_none() && self.explore_loading {
                 ui.add_space(24.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -1944,7 +2487,8 @@ impl App {
             ui.add_space(6.0);
             ui.label(RichText::new("Explore").font(ui::bold(30.0)).color(p.text));
             ui.add_space(4.0);
-            if let Some(ex) = self.explore.clone() {
+            let explore = self.explore.take();
+            if let Some(ex) = &explore {
                 if !ex.moods.is_empty() {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
@@ -1962,7 +2506,9 @@ impl App {
                 self.shelf(ui, "Trending", "Charting on YouTube Music", &ex.trending, false);
                 self.shelf(ui, "New videos", "Latest music videos", &ex.new_videos, false);
                 self.shelf(ui, "Chart artists", "Artists climbing the charts", &ex.chart_artists, false);
+                self.explore = explore;
             } else {
+                self.explore = explore;
                 ui.add_space(20.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -2107,7 +2653,7 @@ impl App {
             }
 
             if self.tab == Tab::All {
-                let sections = self.sections.clone();
+                let sections = std::mem::take(&mut self.sections);
                 let order = ["songs", "albums", "videos", "artists"];
                 for key in order {
                     let Some(items) = sections.get(key) else { continue };
@@ -2123,6 +2669,7 @@ impl App {
                     ui::section_header(ui, &p, label, None);
                     self.item_rows(ui, items, (key == "songs" || key == "videos").then_some(key));
                 }
+                self.sections = sections;
             } else {
                 let items = self.search_items.clone();
                 if items.is_empty() && !self.searching {
@@ -2137,7 +2684,7 @@ impl App {
 
     fn item_rows(&mut self, ui: &mut egui::Ui, items: &[Item], _kind: Option<&str>) {
         let p = self.palette();
-        let all = items.to_vec();
+        let mut play_at: Option<usize> = None;
         for (idx, item) in items.iter().enumerate() {
             let playing = self
                 .current
@@ -2156,11 +2703,14 @@ impl App {
                 self.menu = Some((item.key(), ui.cursor().left_top()));
             }
             if action.play {
-                if item.playable() {
-                    self.acts.push(Act::PlayList(all.clone(), idx));
-                } else {
-                    self.acts.push(Act::Play(item.clone()));
-                }
+                play_at = Some(idx);
+            }
+        }
+        if let Some(idx) = play_at {
+            if items[idx].playable() {
+                self.acts.push(Act::PlayList(items.to_vec(), idx));
+            } else {
+                self.acts.push(Act::Play(items[idx].clone()));
             }
         }
     }
@@ -2530,8 +3080,9 @@ impl App {
                     });
                 });
                 ui.add_space(6.0);
+                let queue = std::mem::take(&mut self.queue);
                 ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    for (i, item) in self.queue.clone().iter().enumerate() {
+                    for (i, item) in queue.iter().enumerate() {
                         let current = i == self.queue_idx;
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
                         if current {
@@ -2557,6 +3108,7 @@ impl App {
                         }
                     }
                 });
+                self.queue = queue;
             });
     }
 
@@ -3019,9 +3571,11 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
         self.take_shot(ctx);
+        self.art.tick();
         self.drain(ctx);
         self.tick(ctx);
         self.audit_step(ctx);
+        self.check_updates();
         self.hotkeys(ctx);
         theme::apply(ctx, self.theme);
 
@@ -3049,6 +3603,7 @@ impl eframe::App for App {
                         ui.painter().vline(r.right() + 11.0, r.y_range(), Stroke::new(1.0_f32, p.border));
                         self.sidebar(ui);
                     });
+                self.sync_modal(ctx);
                 self.queue_panel(ctx);
                 egui::CentralPanel::default()
                     .frame(Frame::new().fill(p.bg_base).inner_margin(Margin { left: 32, right: 32, top: 0, bottom: 0 }))

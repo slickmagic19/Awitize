@@ -9,7 +9,9 @@ mod lyrics;
 mod model;
 mod sidecar;
 mod store;
+mod sync;
 mod theme;
+mod updater;
 mod ui;
 
 use std::path::PathBuf;
@@ -17,6 +19,8 @@ use std::path::PathBuf;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    // A downloaded update lands on the next boot, once the old process is gone.
+    let _ = updater::apply_pending();
     let dir = std::env::var("AWITIZE_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| store::default_dir());
