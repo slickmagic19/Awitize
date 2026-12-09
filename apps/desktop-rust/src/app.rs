@@ -231,6 +231,7 @@ pub struct App {
     gate_focus: bool,
     theme: ThemeId,
     theme_open: bool,
+    maximise_pending: bool,
 
     acts: Vec<Act>,
     last_tick: Instant,
@@ -246,7 +247,7 @@ impl App {
         let store = Store::load(&dir);
         let theme = ThemeId::from_key(&store.settings.theme);
         theme::apply(&cc.egui_ctx, theme);
-        let app = Self {
+        let mut app = Self {
             api: Api::from_env(),
             jobs: Jobs::new(),
             store,
@@ -299,6 +300,7 @@ impl App {
             gate_focus: false,
             theme,
             theme_open: false,
+            maximise_pending: true,
             acts: Vec::new(),
             last_tick: Instant::now(),
             smoke: std::env::var("AWITIZE_SMOKE").ok().map(|_| Smoke::default()),
@@ -308,8 +310,10 @@ impl App {
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| std::env::temp_dir().join("awitize-shots")),
         };
+        // Returning listeners skip the picker; the profile footer brings it back.
         if app.store.active_profile().is_some() {
-            // profiles exist: still open on the gate, like the web shell
+            app.screen = Screen::Main;
+            app.ensure_explore();
         }
         let api = app.api.clone();
         app.jobs.spawn(move |tx| {
@@ -2828,6 +2832,10 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.maximise_pending {
+            self.maximise_pending = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
         self.take_shot(ctx);
         self.drain(ctx);
         self.tick(ctx);
