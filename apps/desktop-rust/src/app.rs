@@ -100,6 +100,19 @@ struct Smoke {
     timed_out: bool,
 }
 
+struct Audit {
+    stage: u8,
+    started: Instant,
+    mark: Instant,
+    shots: Vec<String>,
+}
+
+impl Default for Audit {
+    fn default() -> Self {
+        Self { stage: 0, started: Instant::now(), mark: Instant::now(), shots: Vec::new() }
+    }
+}
+
 impl Default for Smoke {
     fn default() -> Self {
         Self {
@@ -144,6 +157,8 @@ enum Act {
     DeletePlaylist(String),
     Seek(f64),
     TogglePlay,
+    ToggleMute,
+    SetVolume(f32),
     Next,
     Prev,
     OpenMood(String, String),
@@ -219,6 +234,9 @@ pub struct App {
     acts: Vec<Act>,
     last_tick: Instant,
     smoke: Option<Smoke>,
+    audit: Option<Audit>,
+    shot_pending: Option<String>,
+    shot_dir: PathBuf,
 }
 
 impl App {
@@ -282,6 +300,11 @@ impl App {
             acts: Vec::new(),
             last_tick: Instant::now(),
             smoke: std::env::var("AWITIZE_SMOKE").ok().map(|_| Smoke::default()),
+            audit: std::env::var("AWITIZE_AUDIT").ok().map(|_| Audit::default()),
+            shot_pending: None,
+            shot_dir: std::env::var("AWITIZE_SHOTS")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| std::env::temp_dir().join("awitize-shots")),
         };
         if app.store.active_profile().is_some() {
             // profiles exist: still open on the gate, like the web shell
@@ -954,6 +977,18 @@ impl App {
                 self.store.delete_profile(&id);
                 let _ = self.store.save(&self.dir);
             }
+            Act::ToggleMute => {
+                self.store.settings.muted = !self.store.settings.muted;
+                let v = if self.store.settings.muted { 0.0 } else { self.store.settings.volume };
+                self.audio.set_volume(v);
+                let _ = self.store.save(&self.dir);
+            }
+            Act::SetVolume(v) => {
+                self.store.settings.volume = v.clamp(0.0, 1.0);
+                self.store.settings.muted = false;
+                self.audio.set_volume(self.store.settings.volume);
+                let _ = self.store.save(&self.dir);
+            }
             Act::CloseDetail => self.detail = None,
         }
     }
@@ -1023,14 +1058,22 @@ impl App {
                     state.lyrics = self.lyrics.as_ref().map(|l| l.lines.len()).unwrap_or(0);
                     state.synced = self.lyrics.as_ref().map(|l| l.synced).unwrap_or(false);
                     state.position = self.position;
-                    self.tab = Tab::Albums;
+                    self.tab = Tab::All;
+                    self.sections.clear();
+                    self.search_items.clear();
                     self.submit_search();
                     state.stage = 4;
                     state.mark = Instant::now();
                 }
             }
-            4 if !self.search_items.is_empty() => {
-                if let Some(album) = self.search_items.iter().find(|i| i.is_album()).cloned() {
+            4 if !self.sections.is_empty() || !self.search_items.is_empty() => {
+                let album = self
+                    .sections
+                    .get("albums")
+                    .and_then(|v| v.first())
+                    .or_else(|| self.search_items.iter().find(|i| i.openable()))
+                    .cloned();
+                if let Some(album) = album {
                     self.open_detail(&album);
                 }
                 state.stage = 5;
@@ -1087,7 +1130,228 @@ impl App {
         self.smoke = Some(state);
     }
 
+    fn log(&self, msg: &str) {
+        use std::io::Write;
+        let _ = std::fs::create_dir_all(&self.shot_dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.shot_dir.join("audit.log"))
+        {
+            let _ = writeln!(f, "{msg}");
+        }
+    }
+
+    fn request_shot(&mut self, ctx: &egui::Context, name: &str) {
+        self.log(&format!("request_shot {name}"));
+        let _ = std::fs::create_dir_all(&self.shot_dir);
+        self.shot_pending = Some(name.to_string());
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+    }
+
+    fn take_shot(&mut self, ctx: &egui::Context) {
+        let Some(name) = self.shot_pending.clone() else { return };
+        let any = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Screenshot { .. })));
+        self.log(&format!("take_shot {name} event={any}"));
+        let image = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        let Some(image) = image else { return };
+        self.shot_pending = None;
+        let [w, h] = image.size;
+        let mut raw = Vec::with_capacity(w * h * 4);
+        for px in &image.pixels {
+            raw.extend_from_slice(&[px.r(), px.g(), px.b(), px.a()]);
+        }
+        let path = self.shot_dir.join(format!("{name}.png"));
+        if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, raw) {
+            let _ = buf.save(&path);
+            if let Some(audit) = self.audit.as_mut() {
+                audit.shots.push(name);
+            }
+        }
+    }
+
+    // Screen-by-screen capture for visual review (`AWITIZE_AUDIT=1`).
+    fn audit_step(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.audit.take() else { return };
+        if state.started.elapsed() < Duration::from_millis(1200) {
+            self.audit = Some(state);
+            return;
+        }
+        let due = state.mark.elapsed();
+        let reach = |ms: u64| due >= Duration::from_millis(ms);
+        match state.stage {
+            0 => {
+                self.request_shot(ctx, "01-gate");
+                state.stage = 1;
+                state.mark = Instant::now();
+            }
+            1 if reach(1600) => {
+                if let Some(first) = self.store.profiles.first().map(|p| p.id.clone()) {
+                    self.acts.push(Act::SwitchProfile(first));
+                } else {
+                    self.acts.push(Act::AddProfile("Audit".to_string()));
+                }
+                state.stage = 2;
+                state.mark = Instant::now();
+            }
+            2 if reach(3500) => {
+                self.request_shot(ctx, "02-home");
+                state.stage = 3;
+                state.mark = Instant::now();
+            }
+            3 if reach(1600) => {
+                self.q = "radiohead creep".to_string();
+                self.tab = Tab::All;
+                self.submit_search();
+                state.stage = 4;
+                state.mark = Instant::now();
+            }
+            4 if reach(4000) => {
+                self.request_shot(ctx, "03-search");
+                state.stage = 5;
+                state.mark = Instant::now();
+            }
+            5 if reach(900) => {
+                let album = self
+                    .sections
+                    .get("albums")
+                    .and_then(|v| v.first())
+                    .or_else(|| self.sections.get("playlists").and_then(|v| v.first()))
+                    .or_else(|| self.search_items.iter().find(|i| i.openable()))
+                    .cloned();
+                if let Some(item) = album {
+                    self.open_detail(&item);
+                }
+                state.stage = 6;
+                state.mark = Instant::now();
+            }
+            6 if reach(4000) => {
+                self.request_shot(ctx, "04-detail");
+                state.stage = 7;
+                state.mark = Instant::now();
+            }
+            7 if reach(1600) => {
+                self.detail = None;
+                if !self.search_items.is_empty() {
+                    self.acts.push(Act::PlayList(self.search_items.clone(), 0));
+                }
+                state.stage = 8;
+                state.mark = Instant::now();
+            }
+            8 if reach(6000) => {
+                self.request_shot(ctx, "05-playing");
+                state.stage = 9;
+                state.mark = Instant::now();
+            }
+            9 if reach(1600) => {
+                self.queue_open = true;
+                state.stage = 10;
+                state.mark = Instant::now();
+            }
+            10 if reach(2000) => {
+                self.request_shot(ctx, "06-queue");
+                state.stage = 17;
+                state.mark = Instant::now();
+            }
+            17 if reach(1600) => {
+                self.queue_open = false;
+                state.stage = 11;
+                state.mark = Instant::now();
+            }
+            11 if reach(1600) => {
+                self.lyrics_open = true;
+                self.request_lyrics();
+                state.stage = 12;
+                state.mark = Instant::now();
+            }
+            12 if reach(5000) => {
+                self.request_shot(ctx, "07-lyrics");
+                state.stage = 13;
+                state.mark = Instant::now();
+            }
+            13 if reach(1600) => {
+                self.lyrics_open = false;
+                self.view = View::Library;
+                state.stage = 14;
+                state.mark = Instant::now();
+            }
+            14 if reach(3000) => {
+                self.request_shot(ctx, "08-library");
+                state.stage = 15;
+                state.mark = Instant::now();
+            }
+            15 if reach(900) => {
+                self.view = View::Explore;
+                self.ensure_explore();
+                state.stage = 18;
+                state.mark = Instant::now();
+            }
+            18 if reach(4500) => {
+                self.request_shot(ctx, "09-explore");
+                state.stage = 19;
+                state.mark = Instant::now();
+            }
+            19 if reach(1600) => {
+                self.view = View::Search;
+                if let Some(first) = self.search_items.first().cloned() {
+                    self.menu = Some((first.key(), egui::Pos2::new(430.0, 250.0)));
+                }
+                state.stage = 20;
+                state.mark = Instant::now();
+            }
+            20 if reach(1500) => {
+                self.request_shot(ctx, "10-menu");
+                state.stage = 21;
+                state.mark = Instant::now();
+            }
+            21 if reach(1600) => {
+                self.menu = None;
+                let next = self.theme.next();
+                self.acts.push(Act::SetTheme(next));
+                state.stage = 22;
+                state.mark = Instant::now();
+            }
+            22 if reach(1500) => {
+                self.request_shot(ctx, "11-theme");
+                state.stage = 15;
+                state.mark = Instant::now();
+            }
+            15 if reach(1600) => {
+                let summary = serde_json::json!({
+                    "shots": state.shots,
+                    "dir": self.shot_dir.display().to_string(),
+                    "results": self.search_items.len(),
+                    "playing": self.playing,
+                    "view": format!("{:?}", self.view),
+                });
+                if let Ok(path) = std::env::var("AWITIZE_SMOKE_OUT") {
+                    let _ = std::fs::write(path, serde_json::to_vec_pretty(&summary).unwrap_or_default());
+                }
+                println!("AUDIT {summary}");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                state.stage = 16;
+            }
+            _ => {}
+        }
+        self.audit = Some(state);
+    }
+
     fn tick(&mut self, ctx: &egui::Context) {
+        let busy = self.playing
+            || self.resolving.is_some()
+            || self.saving.is_some()
+            || self.searching
+            || self.lyrics_loading;
+        ctx.request_repaint_after(if busy {
+            Duration::from_millis(90)
+        } else {
+            Duration::from_millis(400)
+        });
         if self.last_tick.elapsed() < Duration::from_millis(80) {
             return;
         }
@@ -1122,7 +1386,6 @@ impl App {
                 let _ = tx.send(Msg::Online(online));
             });
         }
-        ctx.request_repaint_after(Duration::from_millis(200));
     }
 
     // ------------------------------------------------------------ shell
@@ -1829,10 +2092,15 @@ impl App {
 
     fn player_bar(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.add_space(18.0);
-            let current = self.current.clone();
+        let full = ui.available_rect_before_wrap();
+        let left_w = 300.0_f32.min(full.width() * 0.34);
+        let right_w = 210.0_f32.min(full.width() * 0.24);
+        let current = self.current.clone();
+
+        // left: artwork, title, like
+        let left_rect = Rect::from_min_size(full.min, Vec2::new(left_w, full.height()));
+        let mut left = ui.new_child(egui::UiBuilder::new().max_rect(left_rect.shrink2(Vec2::new(16.0, 6.0))));
+        left.horizontal_centered(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
             let mut art_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
             ui::art_square(
@@ -1847,39 +2115,108 @@ impl App {
                     rounding: 6,
                 },
             );
-            ui.add_space(2.0);
+            ui.add_space(12.0);
             ui.vertical(|ui| {
-                ui.add_space(8.0);
-                let title = current.as_ref().map(|c| c.title().to_string()).unwrap_or_else(|| "Nothing playing".to_string());
-                ui.label(RichText::new(ui::truncate(&title, 34)).size(14.0).strong().color(p.text));
+                ui.add_space(4.0);
+                let title = current
+                    .as_ref()
+                    .map(|c| c.title().to_string())
+                    .unwrap_or_else(|| "Nothing playing".to_string());
+                ui.label(RichText::new(ui::truncate(&title, 26)).size(13.5).strong().color(p.text));
                 let sub = current.as_ref().map(|c| c.artist_line()).unwrap_or_default();
-                ui.label(RichText::new(ui::truncate(&sub, 34)).size(12.0).color(p.text_dim));
+                let sub = if sub.is_empty() { "—".to_string() } else { sub };
+                ui.label(RichText::new(ui::truncate(&sub, 26)).size(11.5).color(p.text_dim));
             });
-            ui.add_space(8.0);
             if let Some(item) = current.clone() {
+                ui.add_space(4.0);
                 let liked = item.video_id.as_deref().map(|v| self.store.is_liked(v)).unwrap_or(false);
-                let icon_kind = if liked { Icon::HeartFilled } else { Icon::Heart };
-                if ui::icon_button(ui, &p, icon_kind, 18.0, if liked { p.brand } else { p.text_dim }).clicked() {
+                let glyph = if liked { Icon::HeartFilled } else { Icon::Heart };
+                if ui::icon_button(ui, &p, glyph, 17.0, if liked { p.brand } else { p.text_dim }).clicked() {
                     self.acts.push(Act::Like(item.clone()));
                 }
             }
+        });
 
+        // centre: transport over the seek bar
+        let centre_rect = Rect::from_min_max(
+            Pos2::new(full.min.x + left_w, full.min.y),
+            Pos2::new(full.max.x - right_w, full.max.y),
+        );
+        let mut centre = ui.new_child(egui::UiBuilder::new().max_rect(centre_rect.shrink2(Vec2::new(8.0, 4.0))));
+        let button_w = 18.0 * 4.0 + 40.0 + 8.0 * 4.0 + 30.0;
+        centre.vertical_centered(|ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let pad = ((centre_rect.width() - button_w) * 0.5).max(0.0);
+                ui.add_space(pad);
+                if ui::icon_button(ui, &p, Icon::Shuffle, 16.0, if self.shuffle { p.brand } else { p.text_dim }).clicked() {
+                    self.shuffle = !self.shuffle;
+                }
+                ui.add_space(4.0);
+                if ui::icon_button(ui, &p, Icon::Prev, 18.0, p.text).clicked() {
+                    self.acts.push(Act::Prev);
+                }
+                ui.add_space(4.0);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+                let hovered = resp.hovered();
+                ui.painter().circle_filled(rect.center(), 19.0, if hovered { p.brand_hover } else { p.brand });
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                let glyph = if self.playing { Icon::Pause } else { Icon::Play };
+                ui::icon(&mut child, glyph, 17.0, Color32::WHITE);
+                if resp.clicked() {
+                    self.acts.push(Act::TogglePlay);
+                }
+                ui.add_space(4.0);
+                if ui::icon_button(ui, &p, Icon::Next, 18.0, p.text).clicked() {
+                    self.acts.push(Act::Next);
+                }
+                ui.add_space(4.0);
+                if ui::icon_button(ui, &p, Icon::Repeat, 16.0, if self.repeat { p.brand } else { p.text_dim }).clicked() {
+                    self.repeat = !self.repeat;
+                }
+            });
+
+            let total = self
+                .duration
+                .max(current.as_ref().and_then(|c| c.duration_secs()).unwrap_or(0.0));
+            let frac = if total > 0.0 { (self.position / total) as f32 } else { 0.0 };
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new(fmt_secs(self.position)).size(11.0).color(p.text_dim));
+                ui.add_space(6.0);
+                let width = (ui.available_width() - 60.0).max(120.0);
+                let resp = ui::progress_bar(ui, &p, frac, width, 4.0);
+                if resp.dragged() || resp.clicked() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let f = ((pos.x - resp.rect.left()) / resp.rect.width()).clamp(0.0, 1.0);
+                        self.acts.push(Act::Seek(f as f64 * total));
+                    }
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new(fmt_secs(total)).size(11.0).color(p.text_dim));
+            });
+        });
+
+        // right: queue, lyrics, volume
+        let right_rect = Rect::from_min_max(Pos2::new(full.max.x - right_w, full.min.y), full.max);
+        let mut right = ui.new_child(egui::UiBuilder::new().max_rect(right_rect.shrink2(Vec2::new(10.0, 6.0))));
+        right.horizontal_centered(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(20.0);
-                // volume
-                ui::icon_button(ui, &p, if self.store.settings.muted { Icon::VolumeMute } else { Icon::Volume }, 18.0, p.text_dim);
+                ui.add_space(6.0);
+                if ui::icon_button(ui, &p, Icon::Volume, 18.0, p.text_dim).clicked() {
+                    self.acts.push(Act::ToggleMute);
+                }
+                ui.spacing_mut().slider_width = 74.0;
                 let mut vol = self.store.settings.volume;
-                let resp = ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false).trailing_fill(true));
+                let resp = ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false));
                 if resp.changed() {
-                    self.store.settings.volume = vol;
-                    self.store.settings.muted = false;
-                    let v = if self.store.settings.muted { 0.0 } else { vol };
-                    self.audio.set_volume(v);
+                    self.acts.push(Act::SetVolume(vol));
                 }
                 ui.add_space(10.0);
                 if ui::icon_button(ui, &p, Icon::Queue, 18.0, if self.queue_open { p.brand } else { p.text_dim }).clicked() {
                     self.queue_open = !self.queue_open;
                 }
+                ui.add_space(6.0);
                 if ui::icon_button(ui, &p, Icon::Lyrics, 18.0, if self.lyrics_open { p.brand } else { p.text_dim }).clicked() {
                     self.lyrics_open = !self.lyrics_open;
                     if self.lyrics_open && self.lyrics.is_none() {
@@ -1888,50 +2225,6 @@ impl App {
                 }
             });
         });
-
-        // transport row
-        ui.horizontal(|ui| {
-            ui.add_space(92.0);
-            if ui::icon_button(ui, &p, Icon::Shuffle, 17.0, if self.shuffle { p.brand } else { p.text_dim }).clicked() {
-                self.shuffle = !self.shuffle;
-            }
-            if ui::icon_button(ui, &p, Icon::Prev, 18.0, p.text).clicked() {
-                self.acts.push(Act::Prev);
-            }
-            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
-            let hovered = resp.hovered();
-            ui.painter().circle_filled(rect.center(), 20.0, if hovered { p.brand_hover } else { p.brand });
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-            let glyph = if self.playing { Icon::Pause } else { Icon::Play };
-            ui::icon(&mut child, glyph, 18.0, Color32::WHITE);
-            if resp.clicked() {
-                self.acts.push(Act::TogglePlay);
-            }
-            if ui::icon_button(ui, &p, Icon::Next, 18.0, p.text).clicked() {
-                self.acts.push(Act::Next);
-            }
-            if ui::icon_button(ui, &p, Icon::Repeat, 17.0, if self.repeat { p.brand } else { p.text_dim }).clicked() {
-                self.repeat = !self.repeat;
-            }
-
-            ui.add_space(16.0);
-            let total = self.duration.max(self.current.as_ref().and_then(|c| c.duration_secs()).unwrap_or(0.0));
-            let frac = if total > 0.0 { (self.position / total) as f32 } else { 0.0 };
-            let width = ui.available_width() - 150.0;
-            ui.label(RichText::new(fmt_secs(self.position)).size(11.5).color(p.text_dim));
-            let resp = ui::progress_bar(ui, &p, frac, width.max(120.0), 4.0);
-            if resp.dragged() || resp.clicked() {
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    let f = ((pos.x - resp.rect.left()) / resp.rect.width()).clamp(0.0, 1.0);
-                    self.acts.push(Act::Seek((f as f64) * total));
-                }
-            }
-            ui.label(RichText::new(fmt_secs(total)).size(11.5).color(p.text_dim));
-            if self.resolving.is_some() {
-                ui.spinner();
-            }
-        });
-        ui.add_space(4.0);
     }
 
     fn queue_panel(&mut self, ctx: &egui::Context) {
@@ -2381,8 +2674,10 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.take_shot(ctx);
         self.drain(ctx);
         self.tick(ctx);
+        self.audit_step(ctx);
         self.hotkeys(ctx);
         theme::apply(ctx, self.theme);
 
@@ -2394,20 +2689,23 @@ impl eframe::App for App {
                 .exact_height(92.0)
                 .frame(Frame::new().fill(p.bg_raise).inner_margin(Margin::symmetric(10, 2)))
                 .show(ctx, |ui| self.player_bar(ui));
-            egui::SidePanel::left("sidebar")
-                .exact_width(272.0)
-                .resizable(false)
-                .frame(Frame::new().fill(p.bg_raise).inner_margin(Margin::symmetric(8, 4)))
-                .show(ctx, |ui| self.sidebar(ui));
-            self.queue_panel(ctx);
-            egui::CentralPanel::default()
-                .frame(Frame::new().fill(p.bg_base).inner_margin(Margin::symmetric(18, 4)))
-                .show(ctx, |ui| {
-                    self.top_bar(ui);
-                    self.content(ui);
-                });
+            if self.lyrics_open {
+                self.lyrics_overlay(ctx);
+            } else {
+                egui::SidePanel::left("sidebar")
+                    .exact_width(272.0)
+                    .resizable(false)
+                    .frame(Frame::new().fill(p.bg_raise).inner_margin(Margin::symmetric(8, 4)))
+                    .show(ctx, |ui| self.sidebar(ui));
+                self.queue_panel(ctx);
+                egui::CentralPanel::default()
+                    .frame(Frame::new().fill(p.bg_base).inner_margin(Margin::symmetric(18, 4)))
+                    .show(ctx, |ui| {
+                        self.top_bar(ui);
+                        self.content(ui);
+                    });
+            }
             self.detail_window(ctx);
-            self.lyrics_overlay(ctx);
             self.context_menu(ctx);
             self.playlist_dialog(ctx);
         }

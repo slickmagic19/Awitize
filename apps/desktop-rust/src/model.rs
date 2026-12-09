@@ -51,7 +51,7 @@ impl Item {
     }
 
     pub fn openable(&self) -> bool {
-        self.playable() || self.browse_id.is_some() || self.playlist_id.is_some()
+        self.is_album() || self.is_artist() || self.is_playlist()
     }
 
     pub fn key(&self) -> String {
@@ -296,8 +296,12 @@ mod tests {
         assert_eq!(it.artist_line(), "Radiohead");
         assert_eq!(it.duration_secs(), Some(238.0));
         assert!(it.playable());
-        assert!(it.openable());
+        assert!(!it.openable(), "a song plays, it has no detail page");
         assert_eq!(it.key(), "abc");
+
+        let album = item(r#"{"id":"MPREb_x","type":"album","title":"Creep","browseId":"MPREb_x"}"#);
+        assert!(album.openable());
+        assert!(!album.playable());
     }
 
     #[test]
