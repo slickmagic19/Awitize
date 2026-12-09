@@ -3378,8 +3378,9 @@ impl App {
                     ui::Artwork { url: detail.artwork.as_deref(), label: &detail.title, size: 200.0, rounding: 10 },
                 );
                 ui.add_space(24.0);
-                ui.vertical(|ui| {
-                    ui.add_space(26.0);
+                let meta_w = (ui.available_width() - 12.0).max(200.0);
+                ui.allocate_ui_with_layout(Vec2::new(meta_w, 200.0), Layout::top_down(Align::Min), |ui| {
+                    ui.add_space(20.0);
                     ui.label(RichText::new(&detail.title).font(ui::bold(34.0)).color(p.text));
                     ui.add_space(2.0);
                     ui.label(RichText::new(&detail.meta).font(ui::regular(14.0)).color(p.text_dim));
