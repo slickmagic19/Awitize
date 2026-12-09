@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, StrokeKind, TextureHandle,
-    TextureOptions, Ui, Vec2,
+    FontFamily, RichText, TextureOptions, Ui, Vec2,
 };
 
 use crate::jobs::{Jobs, Msg};
@@ -14,6 +14,14 @@ use crate::model::Item;
 use crate::theme::Palette;
 
 pub const RADIUS: u8 = 8;
+
+pub fn regular(size: f32) -> FontId {
+    FontId::proportional(size)
+}
+
+pub fn bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("bold".into()))
+}
 
 // ---------------------------------------------------------------- artwork
 
@@ -98,6 +106,7 @@ pub fn art_square(ui: &mut Ui, art: &mut Art, palette: &Palette, jobs: &Jobs, sp
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
+    ChevronRight,
     Play,
     Pause,
     Prev,
@@ -294,6 +303,10 @@ pub fn icon(ui: &mut Ui, kind: Icon, size: f32, color: Color32) -> Response {
             p.line_segment([Pos2::new(c.x + r * 0.3, c.y - r * 0.45), Pos2::new(c.x - r * 0.3, c.y)], stroke);
             p.line_segment([Pos2::new(c.x - r * 0.3, c.y), Pos2::new(c.x + r * 0.3, c.y + r * 0.45)], stroke);
         }
+        Icon::ChevronRight => {
+            p.line_segment([Pos2::new(c.x - r * 0.3, c.y - r * 0.45), Pos2::new(c.x + r * 0.3, c.y)], stroke);
+            p.line_segment([Pos2::new(c.x + r * 0.3, c.y), Pos2::new(c.x - r * 0.3, c.y + r * 0.45)], stroke);
+        }
         Icon::Home => {
             p.add(egui::Shape::convex_polygon(
                 vec![
@@ -350,12 +363,32 @@ pub fn icon_button(ui: &mut Ui, palette: &Palette, kind: Icon, size: f32, tint: 
     resp
 }
 
+pub fn chrome_button(ui: &mut Ui, palette: &Palette, kind: Icon, enabled: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+    let hovered = resp.hovered() && enabled;
+    let fill = if hovered { palette.bg_hover } else { palette.bg_raise };
+    ui.painter().circle_filled(rect.center(), 17.0, fill);
+    if hovered {
+        ui.painter()
+            .circle_stroke(rect.center(), 17.0, Stroke::new(1.0_f32, palette.border));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let tint = if enabled { if hovered { palette.text } else { palette.text_dim } } else { palette.border };
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    icon(&mut child, kind, 17.0, tint);
+    if !enabled {
+        resp.clone()
+    } else {
+        resp
+    }
+}
+
 // ---------------------------------------------------------------- widgets
 
 pub fn chip(ui: &mut Ui, palette: &Palette, text: &str, selected: bool) -> Response {
-    let font = FontId::proportional(12.5);
+    let font = regular(13.0);
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, palette.text);
-    let size = Vec2::new(galley.size().x + 26.0, 30.0);
+    let size = Vec2::new(galley.size().x + 28.0, 36.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let bg = if selected {
         palette.brand
@@ -364,27 +397,65 @@ pub fn chip(ui: &mut Ui, palette: &Palette, text: &str, selected: bool) -> Respo
     } else {
         palette.bg_raise
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(15), bg);
+    ui.painter().rect_filled(rect, CornerRadius::same(18), bg);
+    if !selected {
+        let stroke = if resp.hovered() { palette.brand } else { palette.border };
+        ui.painter().rect_stroke(rect, CornerRadius::same(18), Stroke::new(1.0_f32, stroke), egui::StrokeKind::Inside);
+    }
     ui.painter().galley(
         rect.center() - galley.size() / 2.0,
         galley,
         if selected { Color32::WHITE } else { palette.text },
     );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     resp
 }
 
-pub fn section_header(ui: &mut Ui, palette: &Palette, title: &str, subtitle: Option<&str>) {
-    ui.add_space(14.0);
-    ui.label(
-        egui::RichText::new(title.to_uppercase())
-            .size(12.0)
-            .strong()
-            .color(palette.text_dim),
-    );
-    if let Some(sub) = subtitle {
-        ui.label(egui::RichText::new(sub).size(13.0).color(palette.text_dim));
+// Search-result tabs in the Electron shell: 8px radius, white when active.
+pub fn pill(ui: &mut Ui, palette: &Palette, text: &str, selected: bool) -> Response {
+    let font = bold(13.5);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, palette.text);
+    let size = Vec2::new(galley.size().x + 32.0, 34.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let (bg, fg, border) = if selected {
+        (Color32::WHITE, palette.bg_base, Color32::WHITE)
+    } else if resp.hovered() {
+        (palette.bg_hover, palette.text, palette.border)
+    } else {
+        (palette.bg_raise, palette.text, palette.border)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+    ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, fg);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    ui.add_space(6.0);
+    resp
+}
+
+/// Section heading in the shell: 22px extra-bold with an optional count.
+pub fn heading(ui: &mut Ui, palette: &Palette, title: &str, count: Option<&str>) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).font(bold(22.0)).color(palette.text));
+        if let Some(count) = count {
+            ui.add_space(2.0);
+            ui.label(RichText::new(count).font(regular(13.0)).color(palette.text_dim));
+        }
+    });
+}
+
+pub fn section_header(ui: &mut Ui, palette: &Palette, title: &str, subtitle: Option<&str>) {
+    ui.add_space(18.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(title).font(bold(22.0)).color(palette.text));
+        if let Some(sub) = subtitle {
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new(sub).font(regular(13.0)).color(palette.text_dim));
+        }
+    });
+    ui.add_space(10.0);
 }
 
 pub fn progress_bar(ui: &mut Ui, palette: &Palette, value: f32, width: f32, height: f32) -> Response {
@@ -426,16 +497,25 @@ pub fn song_row(
     state: &RowState,
 ) -> RowAction {
     let mut action = RowAction { play: false, menu: false };
-    let height = 62.0;
+    let height = 60.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
-    if state.playing {
-        ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), palette.bg_hover);
-    } else if resp.hovered() {
+    if state.playing || resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), palette.bg_raise);
+    }
+    let mut left = rect.left() + 10.0;
+    if let Some(idx) = state.index {
+        ui.painter().text(
+            Pos2::new(rect.left() + 24.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            format!("{}", idx + 1),
+            regular(14.0),
+            palette.text_dim,
+        );
+        left = rect.left() + 40.0;
     }
     let art_size = 44.0;
     let art_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + 9.0, rect.center().y - art_size / 2.0),
+        Pos2::new(left, rect.center().y - art_size / 2.0),
         Vec2::splat(art_size),
     );
     {
@@ -445,83 +525,61 @@ pub fn song_row(
             art,
             palette,
             jobs,
-            Artwork { url: item.artwork.as_deref(), label: item.title(), size: art_size, rounding: 6 },
+            Artwork { url: item.artwork.as_deref(), label: item.title(), size: art_size, rounding: 5 },
         );
     }
-
-    let mut text_left = art_rect.right() + 12.0;
-    if let Some(idx) = state.index {
-        ui.painter().text(
-            Pos2::new(rect.left() + 20.0, rect.center().y),
-            Align2::CENTER_CENTER,
-            format!("{}", idx + 1),
-            FontId::proportional(13.0),
-            palette.text_dim,
-        );
-        text_left = art_rect.right() + 12.0;
-    }
-    let title_color = if state.playing { palette.brand_hover } else { palette.text };
+    let text_left = art_rect.right() + 12.0;
+    let right_pad = rect.right() - 10.0;
+    let title_color = if state.playing { palette.brand } else { palette.text };
     ui.painter().text(
-        Pos2::new(text_left, rect.center().y - 10.0),
+        Pos2::new(text_left, rect.center().y - 9.0),
         Align2::LEFT_CENTER,
-        item.title(),
-        FontId::proportional(14.0),
+        truncate(item.title(), ((right_pad - text_left) / 7.4) as usize),
+        bold(14.0),
         title_color,
     );
     ui.painter().text(
-        Pos2::new(text_left, rect.center().y + 11.0),
+        Pos2::new(text_left, rect.center().y + 10.0),
         Align2::LEFT_CENTER,
-        item.subtitle(),
-        FontId::proportional(12.5),
+        truncate(&item.subtitle(), ((right_pad - text_left) / 6.6) as usize),
+        regular(12.5),
         palette.text_dim,
     );
 
     let dur = item.duration_label();
-    let dur_w = if dur.is_empty() { 0.0 } else { 46.0 };
     if !dur.is_empty() {
         ui.painter().text(
-            Pos2::new(rect.right() - 96.0, rect.center().y),
+            Pos2::new(right_pad - 26.0, rect.center().y),
             Align2::RIGHT_CENTER,
             dur,
-            FontId::proportional(12.5),
+            regular(12.5),
             palette.text_dim,
         );
     }
-
     if state.saved.is_some() {
-        let r = Rect::from_center_size(Pos2::new(rect.right() - 148.0, rect.center().y), Vec2::splat(24.0));
+        let r = Rect::from_center_size(Pos2::new(right_pad - 62.0, rect.center().y), Vec2::splat(24.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
-        icon(&mut child, Icon::Download, 15.0, palette.brand_hover);
+        icon(&mut child, Icon::Download, 15.0, palette.brand);
     }
-    let show = resp.hovered() || state.liked || state.saved.is_some();
-    if state.liked {
-        let r = Rect::from_center_size(Pos2::new(rect.right() - 58.0, rect.center().y), Vec2::splat(26.0));
+    if state.liked && !resp.hovered() {
+        let r = Rect::from_center_size(Pos2::new(right_pad - 62.0, rect.center().y), Vec2::splat(24.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
-        icon(&mut child, Icon::HeartFilled, 16.0, palette.brand);
+        icon(&mut child, Icon::HeartFilled, 15.0, palette.brand);
     }
-    if show {
-        let r = Rect::from_center_size(Pos2::new(rect.right() - 26.0, rect.center().y), Vec2::splat(26.0));
+    if resp.hovered() {
+        let r = Rect::from_center_size(Pos2::new(rect.right() - 26.0, rect.center().y), Vec2::splat(28.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
         if icon_button(&mut child, palette, Icon::Dots, 18.0, palette.text_dim).clicked() {
             action.menu = true;
         }
-        if resp.hovered() {
-            let pr = Rect::from_center_size(
-                Pos2::new(art_rect.center().x, art_rect.center().y),
-                Vec2::splat(art_size),
-            );
-            ui.painter().rect_filled(pr, CornerRadius::same(6), Color32::from_black_alpha(150));
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pr.shrink(10.0)));
-            if icon(&mut child, Icon::Play, art_size - 20.0, Color32::WHITE).clicked() {
-                action.play = true;
-            }
+        let pr = Rect::from_center_size(art_rect.center(), Vec2::splat(art_size));
+        ui.painter().rect_filled(pr, CornerRadius::same(5), Color32::from_black_alpha(140));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pr.shrink(9.0)));
+        if icon(&mut child, Icon::Play, art_size - 18.0, Color32::WHITE).clicked() {
+            action.play = true;
         }
     }
-    let _ = dur_w;
     if resp.clicked() {
-        action.play = true;
-    }
-    if resp.double_clicked() {
         action.play = true;
     }
     if resp.hovered() {
@@ -538,14 +596,13 @@ pub fn card(
     item: &Item,
     width: f32,
 ) -> bool {
-    let height = width + 62.0;
+    let pad = 16.0;
+    let art_size = width - pad * 2.0;
+    let height = art_size + pad * 2.0 + 52.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let bg = if resp.hovered() { palette.bg_hover } else { palette.bg_raise };
-    ui.painter().rect_filled(rect, CornerRadius::same(10), bg);
-    let art_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + 10.0, rect.top() + 10.0),
-        Vec2::splat(width - 20.0),
-    );
+    ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), bg);
+    let art_rect = Rect::from_min_size(Pos2::new(rect.left() + pad, rect.top() + pad), Vec2::splat(art_size));
     {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(art_rect));
         art_square(
@@ -553,34 +610,48 @@ pub fn card(
             art,
             palette,
             jobs,
-            Artwork { url: item.artwork.as_deref(), label: item.title(), size: width - 20.0, rounding: 6 },
+            Artwork { url: item.artwork.as_deref(), label: item.title(), size: art_size, rounding: 6 },
         );
     }
     ui.painter().text(
-        Pos2::new(rect.left() + 12.0, art_rect.bottom() + 14.0),
+        Pos2::new(rect.left() + pad, art_rect.bottom() + 22.0),
         Align2::LEFT_CENTER,
-        truncate(item.title(), (width / 7.2) as usize),
-        FontId::proportional(13.5),
+        truncate(item.title(), ((width - pad * 2.0) / 7.4) as usize),
+        bold(14.0),
         palette.text,
     );
+    let sub = item
+        .artists
+        .first()
+        .cloned()
+        .unwrap_or_else(|| {
+            if item.is_album() {
+                "Album".to_string()
+            } else if item.is_playlist() {
+                "Playlist".to_string()
+            } else if item.is_artist() {
+                "Artist".to_string()
+            } else {
+                String::new()
+            }
+        });
     ui.painter().text(
-        Pos2::new(rect.left() + 12.0, art_rect.bottom() + 34.0),
+        Pos2::new(rect.left() + pad, art_rect.bottom() + 43.0),
         Align2::LEFT_CENTER,
-        truncate(
-            &item.artists.first().cloned().unwrap_or_else(|| {
-                if item.is_album() {
-                    "Album".to_string()
-                } else if item.is_playlist() {
-                    "Playlist".to_string()
-                } else {
-                    String::new()
-                }
-            }),
-            (width / 7.6) as usize,
-        ),
-        FontId::proportional(12.0),
+        truncate(&sub, ((width - pad * 2.0) / 6.8) as usize),
+        regular(13.0),
         palette.text_dim,
     );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        let fab = Rect::from_center_size(
+            Pos2::new(art_rect.right() - 20.0, art_rect.bottom() - 20.0),
+            Vec2::splat(40.0),
+        );
+        ui.painter().circle_filled(fab.center(), 20.0, palette.brand);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(fab));
+        icon(&mut child, Icon::Play, 18.0, Color32::WHITE);
+    }
     resp.clicked()
 }
 

@@ -341,6 +341,17 @@ pub fn install_fonts(ctx: &egui::Context) {
             loaded = true;
         }
     }
+    if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/segoeuib.ttf") {
+        fonts.font_data.insert(
+            "segoe-bold".to_string(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fonts.families.insert(
+            egui::FontFamily::Name("bold".into()),
+            vec!["segoe-bold".to_string(), "segoe".to_string()],
+        );
+        loaded = true;
+    }
     if loaded {
         ctx.set_fonts(fonts);
     }
