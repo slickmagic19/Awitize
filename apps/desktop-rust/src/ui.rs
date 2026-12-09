@@ -24,6 +24,91 @@ pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
 }
 
+// ---------------------------------------------------------------- atmosphere
+
+/// A very low-alpha radial wash behind the page, tinted by the theme. One
+/// mesh, one draw call, re-tinted on every theme swap — this is what makes a
+/// pack feel like a place rather than a recolour.
+pub fn ambient(painter: &egui::Painter, rect: Rect, palette: &Palette) {
+    if palette.glow.a() == 0 || rect.width() < 8.0 || rect.height() < 8.0 {
+        return;
+    }
+    const COLS: usize = 12;
+    const ROWS: usize = 9;
+    let centre = Pos2::new(rect.center().x, rect.top() + rect.height() * 0.06);
+    let radius = (rect.width() * 0.62).max(rect.height() * 0.55);
+    let mut mesh = egui::Mesh::default();
+    for j in 0..=ROWS {
+        for i in 0..=COLS {
+            let p = Pos2::new(
+                rect.left() + rect.width() * (i as f32 / COLS as f32),
+                rect.top() + rect.height() * (j as f32 / ROWS as f32),
+            );
+            let d = (p.distance(centre) / radius).clamp(0.0, 1.0);
+            let a = (1.0 - d) * (1.0 - d) * 0.11;
+            mesh.colored_vertex(p, palette.glow.gamma_multiply(a));
+        }
+    }
+    let stride = (COLS + 1) as u32;
+    for j in 0..ROWS as u32 {
+        for i in 0..COLS as u32 {
+            let k = j * stride + i;
+            mesh.add_triangle(k, k + 1, k + stride);
+            mesh.add_triangle(k + 1, k + stride + 1, k + stride);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// The card's own surface for this theme: fill, hairline and an optional top
+/// highlight, so Flat, Soft and Glass read differently at a glance.
+pub fn surface(painter: &egui::Painter, rect: Rect, palette: &Palette, radius: u8, alpha: f32) {
+    let corner = CornerRadius::same(radius);
+    match palette.surface {
+        crate::theme::Surface::Flat => {
+            painter.rect_filled(rect, corner, palette.bg_raise.gamma_multiply(alpha));
+            painter.rect_stroke(
+                rect,
+                corner,
+                Stroke::new(1.0_f32, palette.border.gamma_multiply(alpha)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        crate::theme::Surface::Soft => {
+            painter.rect_filled(
+                rect,
+                corner,
+                palette.bg_raise.lerp_to_gamma(palette.bg_hover, 0.25).gamma_multiply(alpha),
+            );
+            painter.rect_stroke(
+                rect,
+                corner,
+                Stroke::new(1.0_f32, palette.border.gamma_multiply(alpha * 1.6)),
+                egui::StrokeKind::Inside,
+            );
+            painter.hline(
+                (rect.left() + radius as f32)..=(rect.right() - radius as f32),
+                rect.top() + 1.0,
+                Stroke::new(1.0_f32, Color32::from_white_alpha((14.0 * alpha) as u8)),
+            );
+        }
+        crate::theme::Surface::Glass => {
+            let c = palette.bg_raise;
+            painter.rect_filled(
+                rect,
+                corner,
+                Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (170.0 * alpha) as u8),
+            );
+            painter.rect_stroke(
+                rect,
+                corner,
+                Stroke::new(1.0_f32, Color32::from_white_alpha((20.0 * alpha) as u8)),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------- artwork
 
 /// Artwork never needs more than the largest place it is drawn (lyrics focus,
@@ -353,8 +438,20 @@ pub fn ghost_icon_button(
     resp
 }
 
-pub fn chrome_button(ui: &mut Ui, palette: &Palette, kind: Icon, enabled: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+/// The same history control on an explicit rect, for a bar that lays its
+/// clusters out by measurement rather than by a linear layout.
+pub fn chrome_button_at(
+    ui: &mut Ui,
+    palette: &Palette,
+    kind: Icon,
+    rect: Rect,
+    enabled: bool,
+) -> Response {
+    let resp = ui.interact(
+        rect,
+        ui.id().with(("chrome", icon_name(kind), rect.left() as i32, rect.top() as i32)),
+        Sense::click(),
+    );
     let hovered = resp.hovered() && enabled;
     let fill = if hovered { palette.bg_hover } else { palette.bg_raise };
     ui.painter().circle_filled(rect.center(), 17.0, fill);
@@ -938,8 +1035,15 @@ pub fn card(
     let rise = 12.0 * (1.0 - enter) - 2.0 * hover;
     let body = rect.translate(Vec2::new(0.0, rise));
     let alpha = enter;
-    let fill = palette.bg_raise.lerp_to_gamma(palette.bg_hover, hover);
-    ui.painter().rect_filled(body, CornerRadius::same(RADIUS), fill.gamma_multiply(alpha));
+    let radius = palette.radius;
+    surface(ui.painter(), body, palette, radius, alpha);
+    if hover > 0.01 {
+        ui.painter().rect_filled(
+            body,
+            CornerRadius::same(radius),
+            palette.bg_hover.gamma_multiply(hover * 0.55 * alpha),
+        );
+    }
     let art_rect = Rect::from_min_size(
         Pos2::new(body.left() + pad, body.top() + pad),
         Vec2::splat(art_size),
@@ -951,7 +1055,12 @@ pub fn card(
             art,
             palette,
             jobs,
-            Artwork { url: item.artwork.as_deref(), label: item.title(), size: art_size, rounding: 6 },
+            Artwork {
+                url: item.artwork.as_deref(),
+                label: item.title(),
+                size: art_size,
+                rounding: radius.saturating_sub(2).max(4),
+            },
         );
     }
     let live = playback.is_live() || playback == Playback::Paused;
@@ -1077,12 +1186,12 @@ pub fn skeleton_card(ui: &mut Ui, palette: &Palette, width: f32) {
     let art = width - pad * 2.0;
     let height = art + pad * 2.0 + 52.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), palette.bg_raise);
+    surface(ui.painter(), rect, palette, palette.radius, 1.0);
     shimmer(
         ui.painter(),
         Rect::from_min_size(Pos2::new(rect.left() + pad, rect.top() + pad), Vec2::splat(art)),
         palette,
-        6,
+        palette.radius.saturating_sub(2).max(4),
     );
     shimmer(
         ui.painter(),

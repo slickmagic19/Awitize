@@ -2388,61 +2388,75 @@ impl App {
                 state.stage = 26;
                 state.mark = Instant::now();
             }
-            26 if reach(1500) => {
+            // The theme is switched in one stage and photographed in the next,
+            // because a capture lands a frame after it is requested.
+            26 if reach(1400) => {
                 self.request_shot(ctx, "13-midnight");
-                self.acts.push(Act::SetTheme(ThemeId::Aurora));
                 state.stage = 27;
                 state.mark = Instant::now();
             }
-            27 if reach(1500) => {
-                self.request_shot(ctx, "14-aurora");
-                self.acts.push(Act::SetTheme(ThemeId::Amoled));
+            27 if reach(1000) => {
+                self.acts.push(Act::SetTheme(ThemeId::Aurora));
                 state.stage = 28;
                 state.mark = Instant::now();
             }
-            28 if reach(1500) => {
-                self.request_shot(ctx, "15-amoled");
-                self.acts.push(Act::SetTheme(ThemeId::Awitize));
+            28 if reach(1400) => {
+                self.request_shot(ctx, "14-aurora");
                 state.stage = 29;
                 state.mark = Instant::now();
             }
-            29 if reach(1500) => {
-                self.sync_open = true;
-                self.open_sync();
+            29 if reach(1000) => {
+                self.acts.push(Act::SetTheme(ThemeId::Amoled));
                 state.stage = 30;
                 state.mark = Instant::now();
             }
-            30 if reach(2500) => {
-                self.request_shot(ctx, "16-sync");
+            30 if reach(1400) => {
+                self.request_shot(ctx, "15-amoled");
                 state.stage = 31;
                 state.mark = Instant::now();
             }
-            31 if reach(1200) => {
-                self.close_sync();
-                self.menu_open = true;
+            31 if reach(1000) => {
+                self.acts.push(Act::SetTheme(ThemeId::Awitize));
                 state.stage = 32;
                 state.mark = Instant::now();
             }
-            32 if reach(1500) => {
-                self.request_shot(ctx, "17-account");
+            32 if reach(1000) => {
+                self.sync_open = true;
+                self.open_sync();
                 state.stage = 33;
                 state.mark = Instant::now();
             }
-            33 if reach(1200) => {
-                self.menu_open = false;
-                self.screen = Screen::Gate;
+            33 if reach(2500) => {
+                self.request_shot(ctx, "16-sync");
                 state.stage = 34;
                 state.mark = Instant::now();
             }
-            34 if reach(1500) => {
-                self.request_shot(ctx, "18-gate");
+            34 if reach(1200) => {
+                self.close_sync();
+                self.menu_open = true;
+                state.stage = 35;
+                state.mark = Instant::now();
+            }
+            35 if reach(1500) => {
+                self.request_shot(ctx, "17-account");
                 state.stage = 36;
                 state.mark = Instant::now();
             }
             36 if reach(1200) => {
-                state.stage = 35;
+                self.menu_open = false;
+                self.screen = Screen::Gate;
+                state.stage = 37;
+                state.mark = Instant::now();
             }
-            35 => {
+            37 if reach(1500) => {
+                self.request_shot(ctx, "18-gate");
+                state.stage = 38;
+                state.mark = Instant::now();
+            }
+            38 if reach(1200) => {
+                state.stage = 39;
+            }
+            39 => {
                 let (maximized, monitor, inner) = ctx.input(|i| {
                     let vp = i.viewport();
                     (
@@ -3052,21 +3066,41 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
-        ui.add_space(18.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            if ui::chrome_button(ui, &p, Icon::Back, !self.nav_back.is_empty()).clicked() {
-                self.nav_go_back();
+        ui.add_space(14.0);
+        // Three clusters laid out from measured rectangles: history on the
+        // left, the search field centred on the page, status on the right.
+        // Nothing shares a line with anything else, so the field can never be
+        // left floating in a half-empty row.
+        let bar = ui.available_rect_before_wrap();
+        let h = 42.0;
+        let cy = bar.top() + h * 0.5;
+
+        let mut x = bar.left();
+        for (icon, enabled, back) in [
+            (Icon::Back, !self.nav_back.is_empty(), true),
+            (Icon::ChevronRight, !self.nav_fwd.is_empty(), false),
+        ] {
+            let r = Rect::from_center_size(Pos2::new(x + 17.0, cy), Vec2::splat(34.0));
+            if ui::chrome_button_at(ui, &p, icon, r, enabled).clicked() {
+                if back {
+                    self.nav_go_back();
+                } else {
+                    self.nav_go_fwd();
+                }
             }
-            if ui::chrome_button(ui, &p, Icon::ChevronRight, !self.nav_fwd.is_empty()).clicked() {
-                self.nav_go_fwd();
-            }
-            let search_w = (ui.available_width() - 150.0).clamp(240.0, 420.0);
-            let frame = Frame::new()
-                .fill(p.bg_raise)
-                .stroke(Stroke::new(1.0_f32, if self.search_rect.is_some() && ui.memory(|m| m.focused().is_some()) { p.brand } else { p.border }))
-                .corner_radius(CornerRadius::same(20))
-                .inner_margin(Margin::symmetric(16, 10));
+            x += 44.0;
+        }
+
+        let search_w = (bar.width() * 0.46).clamp(300.0, 560.0);
+        let search = Rect::from_center_size(Pos2::new(bar.center().x, cy), Vec2::new(search_w, h));
+        let focused = self.search_rect.is_some() && ui.memory(|m| m.focused().is_some());
+        let frame = Frame::new()
+            .fill(p.bg_raise)
+            .stroke(Stroke::new(1.0_f32, if focused { p.brand } else { p.border }))
+            .corner_radius(CornerRadius::same(21))
+            .inner_margin(Margin::symmetric(16, 10));
+        let inner_w = (search_w - 32.0 - 21.0).max(120.0);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(search), |ui| {
             frame.show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(17.0), Sense::hover());
@@ -3077,7 +3111,7 @@ impl App {
                         egui::TextEdit::singleline(&mut self.q)
                             .hint_text("Search songs, artists…")
                             .font(ui::regular(13.5))
-                            .desired_width(search_w)
+                            .desired_width(inner_w)
                             .frame(false),
                     );
                     if self.search_focus {
@@ -3092,23 +3126,36 @@ impl App {
                     }
                 });
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(16.0);
-                if !self.online {
-                    Frame::new()
-                        .fill(p.bg_raise)
-                        .corner_radius(CornerRadius::same(14))
-                        .inner_margin(Margin::symmetric(12, 6))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Offline — downloads only").size(12.0).color(p.brand_hover));
-                        });
-                }
-                if self.searching {
-                    ui.spinner();
-                }
-            });
         });
-        ui.add_space(4.0);
+
+        let mut right = bar.right();
+        if self.searching {
+            let r = Rect::from_center_size(Pos2::new(right - 10.0, cy), Vec2::splat(18.0));
+            ui.put(r, egui::Spinner::new().size(16.0).color(p.brand_hover));
+            right -= 36.0;
+        }
+        if !self.online {
+            let w = 178.0;
+            let r = Rect::from_min_size(Pos2::new(right - w, cy - 14.0), Vec2::new(w, 28.0));
+            ui.painter().rect_filled(r, CornerRadius::same(14), p.bg_raise);
+            ui.painter().rect_stroke(
+                r,
+                CornerRadius::same(14),
+                Stroke::new(1.0_f32, p.border),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                "Offline — downloads only",
+                ui::regular(12.0),
+                p.brand_hover,
+            );
+        }
+
+        let consumed = Rect::from_min_size(bar.min, Vec2::new(bar.width(), h));
+        ui.allocate_rect(consumed, Sense::hover());
+        ui.add_space(6.0);
     }
 
     fn content(&mut self, ui: &mut egui::Ui) {
@@ -4191,13 +4238,12 @@ impl App {
                             let tp = theme::palette(id);
                             let selected = id == self.theme;
                             let (rect, resp) =
-                                ui.allocate_exact_size(Vec2::new(148.0, 50.0), Sense::click());
+                                ui.allocate_exact_size(Vec2::new(148.0, 62.0), Sense::click());
+                            let lit = crate::motion::follow(ui.ctx(), resp.id, resp.hovered(), crate::motion::FAST);
                             let bg = if selected {
                                 p.bg_hover
-                            } else if resp.hovered() {
-                                p.bg_raise
                             } else {
-                                Color32::TRANSPARENT
+                                p.bg_raise.gamma_multiply(lit)
                             };
                             ui.painter().rect_filled(rect, CornerRadius::same(10), bg);
                             if selected {
@@ -4208,30 +4254,45 @@ impl App {
                                     egui::StrokeKind::Inside,
                                 );
                             }
+                            // A pack preview, not a swatch: the theme's own
+                            // wash, surface style and radius, drawn small.
                             let sw = Rect::from_min_size(
-                                Pos2::new(rect.left() + 9.0, rect.center().y - 13.0),
-                                Vec2::splat(26.0),
+                                Pos2::new(rect.left() + 9.0, rect.center().y - 21.0),
+                                Vec2::splat(42.0),
                             );
-                            ui.painter().rect_filled(sw, CornerRadius::same(8), tp.bg_base);
-                            ui.painter().circle_filled(sw.center(), 6.0, tp.brand);
-                            ui.painter().circle_filled(
-                                Pos2::new(sw.center().x + 7.0, sw.center().y + 6.0),
-                                4.0,
-                                tp.brand_hover,
+                            let swatch = ui.painter().with_clip_rect(sw);
+                            swatch.rect_filled(sw, CornerRadius::same(9), tp.bg_base);
+                            swatch.circle_filled(
+                                Pos2::new(sw.center().x, sw.top() + 12.0),
+                                22.0,
+                                tp.glow.gamma_multiply(0.30),
                             );
+                            let mini = Rect::from_min_size(
+                                Pos2::new(sw.left() + 7.0, sw.top() + 9.0),
+                                Vec2::new(28.0, 28.0),
+                            );
+                            ui::surface(&swatch, mini, &tp, tp.radius.min(8), 1.0);
+                            swatch.circle_filled(Pos2::new(sw.center().x, sw.center().y + 3.0), 5.0, tp.brand);
                             ui.painter().text(
-                                Pos2::new(rect.left() + 44.0, rect.center().y - 8.0),
+                                Pos2::new(rect.left() + 60.0, rect.center().y - 12.0),
                                 Align2::LEFT_CENTER,
                                 id.label(),
-                                FontId::proportional(12.5),
+                                ui::bold(12.5),
                                 p.text,
                             );
                             ui.painter().text(
-                                Pos2::new(rect.left() + 44.0, rect.center().y + 8.0),
+                                Pos2::new(rect.left() + 60.0, rect.center().y + 4.0),
                                 Align2::LEFT_CENTER,
                                 id.blurb(),
                                 FontId::proportional(10.5),
                                 p.text_dim,
+                            );
+                            ui.painter().text(
+                                Pos2::new(rect.left() + 60.0, rect.center().y + 19.0),
+                                Align2::LEFT_CENTER,
+                                format!("{} · {}px", tp.surface.label(), tp.radius),
+                                FontId::proportional(9.5),
+                                p.text_dim.gamma_multiply(0.8),
                             );
                             if resp.clicked() {
                                 self.acts.push(Act::SetTheme(id));
@@ -4361,6 +4422,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg_base).inner_margin(Margin::symmetric(28, 18)))
             .show(ctx, |ui| {
+                ui::ambient(ui.painter(), ui.max_rect(), &p);
                 let item = self.current.clone();
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5133,6 +5195,7 @@ impl eframe::App for App {
                 egui::CentralPanel::default()
                     .frame(Frame::new().fill(p.bg_base).inner_margin(Margin { left: 32, right: 32, top: 0, bottom: 0 }))
                     .show(ctx, |ui| {
+                        ui::ambient(ui.painter(), ui.max_rect(), &p);
                         self.top_bar(ui);
                         if self.detail.is_some() {
                             self.detail_view(ui);

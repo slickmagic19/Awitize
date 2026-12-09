@@ -95,6 +95,28 @@ impl ThemeId {
     }
 }
 
+/// How a theme treats its surfaces. Colour alone is not a theme: the surface,
+/// the corner radius and the ambient wash are what make a pack feel different.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Surface {
+    /// Solid card, hairline border — the reference look.
+    Flat,
+    /// Slightly lifted card with a top highlight.
+    Soft,
+    /// Translucent card that lets the ambient wash through.
+    Glass,
+}
+
+impl Surface {
+    pub fn label(self) -> &'static str {
+        match self {
+            Surface::Flat => "Flat",
+            Surface::Soft => "Soft",
+            Surface::Glass => "Glass",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub bg_base: Color32,
@@ -110,6 +132,11 @@ pub struct Palette {
     pub danger: Color32,
     pub border: Color32,
     pub track: Color32,
+    /// Ambient wash tinted behind the content; transparent means none.
+    pub glow: Color32,
+    pub surface: Surface,
+    /// Card corner radius for this pack.
+    pub radius: u8,
 }
 
 const fn rgb(hex: u32) -> Color32 {
@@ -132,6 +159,9 @@ pub fn palette(id: ThemeId) -> Palette {
             danger: rgb(0xF62E5C),
             border: Color32::from_rgba_unmultiplied(148, 175, 255, 30),
             track: rgb(0x26314F),
+            glow: rgb(0x2E7CF6),
+            surface: Surface::Soft,
+            radius: 12,
         },
         ThemeId::Aurora => Palette {
             bg_base: rgb(0x08131A),
@@ -147,6 +177,9 @@ pub fn palette(id: ThemeId) -> Palette {
             danger: rgb(0xFF5C7A),
             border: Color32::from_rgba_unmultiplied(120, 240, 220, 32),
             track: rgb(0x1E3B45),
+            glow: rgb(0x2BE0C8),
+            surface: Surface::Glass,
+            radius: 16,
         },
         ThemeId::Midnight => Palette {
             bg_base: rgb(0x0A0918),
@@ -162,6 +195,9 @@ pub fn palette(id: ThemeId) -> Palette {
             danger: rgb(0xFF4D7C),
             border: Color32::from_rgba_unmultiplied(150, 120, 255, 32),
             track: rgb(0x2A2450),
+            glow: rgb(0x8B5CFF),
+            surface: Surface::Soft,
+            radius: 14,
         },
         ThemeId::Sunset => Palette {
             bg_base: rgb(0x170D12),
@@ -177,6 +213,9 @@ pub fn palette(id: ThemeId) -> Palette {
             danger: rgb(0xFF4D6D),
             border: Color32::from_rgba_unmultiplied(255, 160, 120, 32),
             track: rgb(0x3E2620),
+            glow: rgb(0xFF7A45),
+            surface: Surface::Flat,
+            radius: 8,
         },
         ThemeId::Forest => Palette {
             bg_base: rgb(0x08120E),
@@ -192,6 +231,9 @@ pub fn palette(id: ThemeId) -> Palette {
             danger: rgb(0xFF5C5C),
             border: Color32::from_rgba_unmultiplied(120, 230, 170, 30),
             track: rgb(0x22402F),
+            glow: rgb(0x3DDC84),
+            surface: Surface::Soft,
+            radius: 10,
         },
         ThemeId::Rose => Palette {
             bg_base: rgb(0x140C11),
@@ -207,6 +249,9 @@ pub fn palette(id: ThemeId) -> Palette {
             danger: rgb(0xFF3B5C),
             border: Color32::from_rgba_unmultiplied(255, 130, 165, 32),
             track: rgb(0x3A2130),
+            glow: rgb(0xFF5C8A),
+            surface: Surface::Glass,
+            radius: 18,
         },
         ThemeId::Mono => Palette {
             bg_base: rgb(0x101013),
@@ -222,6 +267,9 @@ pub fn palette(id: ThemeId) -> Palette {
             danger: rgb(0xFF6B6B),
             border: Color32::from_rgba_unmultiplied(230, 232, 240, 30),
             track: rgb(0x33363E),
+            glow: rgb(0xE8E9EF),
+            surface: Surface::Flat,
+            radius: 6,
         },
         ThemeId::Amoled => Palette {
             bg_base: rgb(0x000000),
@@ -237,6 +285,9 @@ pub fn palette(id: ThemeId) -> Palette {
             danger: rgb(0xFF4D5E),
             border: Color32::from_rgba_unmultiplied(255, 255, 255, 22),
             track: rgb(0x222228),
+            glow: Color32::TRANSPARENT,
+            surface: Surface::Flat,
+            radius: 4,
         },
         ThemeId::Spotify => Palette {
             bg_base: rgb(0x121212),
@@ -252,6 +303,9 @@ pub fn palette(id: ThemeId) -> Palette {
             danger: rgb(0xFF4D5E),
             border: Color32::from_rgba_unmultiplied(255, 255, 255, 26),
             track: rgb(0x4D4D4D),
+            glow: rgb(0x1DB954),
+            surface: Surface::Soft,
+            radius: 8,
         },
         ThemeId::Youtube => Palette {
             bg_base: rgb(0x0F0F0F),
@@ -267,6 +321,9 @@ pub fn palette(id: ThemeId) -> Palette {
             danger: rgb(0xFF6060),
             border: Color32::from_rgba_unmultiplied(255, 255, 255, 38),
             track: rgb(0x3F3F3F),
+            glow: rgb(0xFF0033),
+            surface: Surface::Flat,
+            radius: 8,
         },
         ThemeId::Soundcloud => Palette {
             bg_base: rgb(0x131317),
@@ -282,6 +339,9 @@ pub fn palette(id: ThemeId) -> Palette {
             danger: rgb(0xFF4D4D),
             border: Color32::from_rgba_unmultiplied(255, 255, 255, 26),
             track: rgb(0x3A3A42),
+            glow: rgb(0xFF5500),
+            surface: Surface::Flat,
+            radius: 10,
         },
     }
 }
@@ -360,6 +420,27 @@ pub fn install_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_theme_is_a_pack_not_just_a_palette() {
+        let mut flat = 0;
+        let mut soft = 0;
+        let mut glass = 0;
+        for id in ThemeId::ALL {
+            let p = palette(id);
+            assert!((4..=20).contains(&p.radius), "{id:?} has an odd radius {}", p.radius);
+            match p.surface {
+                Surface::Flat => flat += 1,
+                Surface::Soft => soft += 1,
+                Surface::Glass => glass += 1,
+            }
+            if id != ThemeId::Amoled {
+                assert!(p.glow.a() > 0, "{id:?} paints no ambient wash");
+            }
+            assert!(!p.surface.label().is_empty());
+        }
+        assert!(flat > 0 && soft > 0 && glass > 0, "the packs must differ in surface, not only in hue");
+    }
 
     #[test]
     fn themes_cycle_and_round_trip() {
