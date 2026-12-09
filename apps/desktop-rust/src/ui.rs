@@ -150,9 +150,9 @@ pub fn icon(ui: &mut Ui, kind: Icon, size: f32, color: Color32) -> Response {
             let dir = if kind == Icon::Next { 1.0 } else { -1.0 };
             p.add(egui::Shape::convex_polygon(
                 vec![
-                    Pos2::new(c.x + dir * r * 0.6, c.y - r * 0.55),
-                    Pos2::new(c.x + dir * r * 0.6, c.y + r * 0.55),
-                    Pos2::new(c.x - dir * r * 0.35, c.y),
+                    Pos2::new(c.x - dir * r * 0.55, c.y - r * 0.6),
+                    Pos2::new(c.x - dir * r * 0.55, c.y + r * 0.6),
+                    Pos2::new(c.x + dir * r * 0.6, c.y),
                 ],
                 fill,
                 Stroke::NONE,

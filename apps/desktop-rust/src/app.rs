@@ -1628,7 +1628,10 @@ impl App {
         ui.add_space(4.0);
 
         let playlists = self.store.playlists();
-        ScrollArea::vertical().max_height(ui.available_height() - 150.0).auto_shrink([false, false]).show(ui, |ui| {
+        let panel = ui.max_rect();
+        let footer_h = 58.0;
+        let list_h = (panel.bottom() - footer_h - ui.cursor().top()).max(80.0);
+        ScrollArea::vertical().max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
             if playlists.is_empty() {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -1660,9 +1663,15 @@ impl App {
             }
         });
 
-        // profile footer
+        // profile footer, pinned to the panel bottom so it can never overlap the player bar
+        let foot = Rect::from_min_max(
+            Pos2::new(panel.left(), panel.bottom() - footer_h),
+            Pos2::new(panel.right(), panel.bottom()),
+        );
+        let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(foot));
+        let ui = &mut fui;
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add_space(10.0);
                 if let Some(profile) = self.store.active_profile().cloned() {
@@ -2139,8 +2148,10 @@ impl App {
     fn player_bar(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
         let full = ui.available_rect_before_wrap();
-        let left_w = 300.0_f32.min(full.width() * 0.34);
-        let right_w = 210.0_f32.min(full.width() * 0.24);
+        let centre_w = 560.0_f32.min(full.width() * 0.48);
+        let side_w = ((full.width() - centre_w) * 0.5).max(220.0);
+        let left_w = side_w;
+        let right_w = side_w;
         let current = self.current.clone();
 
         // left: artwork, title, like

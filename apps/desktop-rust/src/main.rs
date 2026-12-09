@@ -26,6 +26,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([1100.0, 680.0])
+            .with_maximized(true)
             .with_title("Awitize")
             .with_app_id("com.awitize.player"),
         ..Default::default()
