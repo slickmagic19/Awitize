@@ -173,6 +173,46 @@ struct Smoke {
     detail: Option<(String, usize)>,
     theme: String,
     timed_out: bool,
+    vol: f32,
+    muted: bool,
+    seek: bool,
+    shuffle: bool,
+    repeat: bool,
+    queue_jump: bool,
+    playlist: (usize, usize),
+    pl_items: usize,
+    pl_id: String,
+    sync: bool,
+}
+
+/// Centre-crops a chosen image to a square, scales it to 256 px and writes it
+/// into the profile's photo folder. Runs off the UI thread: a 12-megapixel JPEG
+/// takes a noticeable moment to decode.
+fn square_photo(path: &std::path::Path, dir: &std::path::Path, name: &str) -> Result<Option<String>, String> {
+    let img = image::open(path).map_err(|_| "Could not read that image — try a JPG or PNG.".to_string())?;
+    let side = img.width().min(img.height());
+    let square = img.crop_imm((img.width() - side) / 2, (img.height() - side) / 2, side, side);
+    let scaled = square.resize(256, 256, image::imageops::FilterType::Lanczos3);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    scaled.save(dir.join(name)).map_err(|e| e.to_string())?;
+    Ok(Some(name.to_string()))
+}
+
+/// The virtual desktop in the same pixels this process reports window rects in,
+/// used when a session refuses to maximize the window for us.
+#[cfg(windows)]
+fn screen_size() -> Option<(f32, f32)> {
+    extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    // SM_CXVIRTUALSCREEN = 78, SM_CYVIRTUALSCREEN = 79.
+    let (w, h) = unsafe { (GetSystemMetrics(78), GetSystemMetrics(79)) };
+    (w > 0 && h > 0).then_some((w as f32, h as f32))
+}
+
+#[cfg(not(windows))]
+fn screen_size() -> Option<(f32, f32)> {
+    None
 }
 
 struct Audit {
@@ -205,6 +245,16 @@ impl Default for Smoke {
             detail: None,
             theme: String::new(),
             timed_out: false,
+            vol: 0.0,
+            muted: false,
+            seek: false,
+            shuffle: false,
+            repeat: false,
+            queue_jump: false,
+            playlist: (0, 0),
+            pl_items: 0,
+            pl_id: String::new(),
+            sync: false,
         }
     }
 }
@@ -226,7 +276,10 @@ enum Act {
     PlayList(Vec<Item>, usize),
     Like(Item),
     Save(Item),
+    SaveAll(Vec<Item>),
     Unsave(String),
+    CheckHealth,
+    ClearCaches,
     AddToPlaylist(String, Item),
     NewPlaylist(Option<Item>),
     DeletePlaylist(String),
@@ -295,6 +348,13 @@ pub struct App {
 
     offline: HashMap<String, u64>,
     saving: Option<String>,
+    save_queue: Vec<String>,
+    bulk_total: usize,
+    bulk_done: usize,
+    gate_color: Option<[u8; 3]>,
+    menu_open: bool,
+    max_start: Instant,
+    max_step: u8,
     online: bool,
     last_probe: Instant,
 
@@ -379,6 +439,13 @@ impl App {
             lyrics_active: None,
             offline: HashMap::new(),
             saving: None,
+            save_queue: Vec::new(),
+            bulk_total: 0,
+            bulk_done: 0,
+            gate_color: None,
+            menu_open: false,
+            max_start: Instant::now(),
+            max_step: 0,
             online: true,
             last_probe: Instant::now(),
             toasts: Vec::new(),
@@ -940,7 +1007,33 @@ impl App {
                     match result {
                         Ok(bytes) => {
                             self.offline.insert(video_id, bytes);
-                            self.ok("Saved offline.");
+                            if self.bulk_total == 0 {
+                                self.ok("Saved offline.");
+                            }
+                        }
+                        Err(e) => self.err(e),
+                    }
+                    if let Some(next) = self.save_queue.pop() {
+                        self.bulk_done += 1;
+                        self.start_save(next);
+                    } else if self.bulk_total > 0 {
+                        let done = self.bulk_done + 1;
+                        self.ok(format!("Saved {done} tracks offline."));
+                        self.bulk_total = 0;
+                        self.bulk_done = 0;
+                    }
+                }
+                Msg::Health(result) => match result {
+                    Ok(true) => self.ok("Backend healthy."),
+                    Ok(false) => self.info("Backend odd."),
+                    Err(_) => self.err("Backend unreachable."),
+                },
+                Msg::Photo { id, result } => {
+                    match result {
+                        Ok(path) => {
+                            self.store.set_profile_photo(&id, path);
+                            let _ = self.store.save(&self.dir);
+                            self.ok("Profile photo updated.");
                         }
                         Err(e) => self.err(e),
                     }
@@ -1543,12 +1636,45 @@ impl App {
                     self.info("A download is already running — give it a moment.");
                     return;
                 }
-                self.saving = Some(vid.clone());
+                self.start_save(vid);
+            }
+            Act::SaveAll(items) => {
+                if !self.online {
+                    self.info("You're offline — downloads need a connection.");
+                    return;
+                }
+                let want: Vec<String> = items
+                    .iter()
+                    .filter(|i| i.playable())
+                    .filter_map(|i| i.video_id.clone())
+                    .filter(|v| !self.offline.contains_key(v))
+                    .collect();
+                if want.is_empty() {
+                    self.info("Everything here is already saved offline.");
+                    return;
+                }
+                self.bulk_total = want.len();
+                self.bulk_done = 0;
+                self.save_queue = want;
+                self.info(format!("Saving {} tracks for offline…", self.bulk_total));
+                if self.saving.is_none() {
+                    if let Some(next) = self.save_queue.pop() {
+                        self.start_save(next);
+                    }
+                }
+            }
+            Act::CheckHealth => {
                 let api = self.api.clone();
                 self.jobs.spawn(move |tx| {
-                    let res = api.offline_save(&vid);
-                    let _ = tx.send(Msg::Saved { video_id: vid, result: res });
+                    let _ = tx.send(Msg::Health(api.health()));
                 });
+            }
+            Act::ClearCaches => {
+                self.art.clear();
+                self.detail = None;
+                self.explore = None;
+                self.because = None;
+                self.ok("Caches cleared.");
             }
             Act::Unsave(vid) => {
                 let api = self.api.clone();
@@ -1655,7 +1781,7 @@ impl App {
     fn smoke_step(&mut self, ctx: &egui::Context) {
         let Some(mut state) = self.smoke.take() else { return };
         let elapsed = state.started.elapsed();
-        if elapsed > Duration::from_secs(180) && state.stage < 6 {
+        if elapsed > Duration::from_secs(180) && state.stage < 13 {
             println!("SMOKE timeout at stage {}", state.stage);
             if let Ok(path) = std::env::var("AWITIZE_SMOKE_OUT") {
                 let s = serde_json::json!({
@@ -1752,9 +1878,80 @@ impl App {
                 let next = self.theme.next();
                 state.theme = next.key().to_string();
                 self.acts.push(Act::SetTheme(next));
-                state.stage = 6;
+                self.acts.push(Act::SetVolume(0.35));
+                state.stage = 7;
             }
-            6 => {
+            7 => {
+                if (self.store.settings.volume - 0.35).abs() > 0.01 || self.store.settings.muted {
+                    state.stage = 12;
+                    self.smoke = Some(state);
+                    return;
+                }
+                state.vol = self.audio.volume();
+                self.acts.push(Act::ToggleMute);
+                state.stage = 8;
+            }
+            8 => {
+                if !self.store.settings.muted || self.audio.volume() != 0.0 {
+                    state.stage = 12;
+                    self.smoke = Some(state);
+                    return;
+                }
+                state.muted = true;
+                self.acts.push(Act::ToggleMute);
+                self.acts.push(Act::Seek((self.duration / 2.0).max(1.0)));
+                state.stage = 9;
+                state.mark = Instant::now();
+            }
+            9 if state.mark.elapsed() > Duration::from_millis(900) => {
+                state.seek = self.duration > 0.0 && self.position > self.duration * 0.25;
+                self.acts.push(Act::SetVolume(0.6));
+                self.shuffle = true;
+                self.repeat = true;
+                state.stage = 10;
+            }
+            10 => {
+                state.shuffle = self.shuffle;
+                state.repeat = self.repeat;
+                let before = self.store.playlists().len();
+                self.create_playlist("Smoke", None);
+                state.playlist = (before, self.store.playlists().len());
+                if let Some(pl) = self.store.playlists().last() {
+                    state.pl_id = pl.id.clone();
+                }
+                if let Some(item) = self.current.clone() {
+                    self.acts.push(Act::AddToPlaylist(state.pl_id.clone(), item));
+                }
+                state.stage = 11;
+            }
+            11 => {
+                let added = self
+                    .store
+                    .playlist(&state.pl_id)
+                    .map(|p| p.items.len())
+                    .unwrap_or(0);
+                if added == 0 && state.mark.elapsed() < Duration::from_secs(3) {
+                    self.smoke = Some(state);
+                    return;
+                }
+                state.pl_items = added;
+                self.acts.push(Act::DeletePlaylist(state.pl_id.clone()));
+                if self.queue.len() > 1 && self.queue_idx != 1 {
+                    self.queue_idx = 1;
+                    self.play_current();
+                }
+                state.queue_jump = self.queue_idx == 1 && self.resolving.is_some();
+                self.open_sync();
+                state.sync = self.sync_session.is_some() && self.sync_phase == SyncPhase::Waiting;
+                state.stage = 12;
+                state.mark = Instant::now();
+            }
+            12 if state.mark.elapsed() > Duration::from_millis(400) => {
+                let left = self.store.playlists().len();
+                state.pl_id = if left == state.playlist.0 { String::new() } else { "mismatch".to_string() };
+                state.stage = 13;
+            }
+            13 => {
                 let summary = serde_json::json!({
                     "ok": state.playing
                         && state.results > 0
@@ -1774,6 +1971,25 @@ impl App {
                     "timed_out": state.timed_out,
                     "audio_device": self.audio.available(),
                     "online": self.online,
+                    "volume": state.vol,
+                    "muted": state.muted,
+                    "seek_ok": state.seek,
+                    "shuffle": state.shuffle,
+                    "repeat": state.repeat,
+                    "queue_jump": state.queue_jump,
+                    "playlists": [state.playlist.0, state.playlist.1, state.pl_items],
+                    "playlist_deleted": state.pl_id.is_empty(),
+                    "sync_started": state.sync,
+                    "controls_ok": state.vol > 0.0
+                        && state.muted
+                        && state.seek
+                        && state.shuffle
+                        && state.repeat
+                        && state.queue_jump
+                        && state.playlist.1 == state.playlist.0 + 1
+                        && state.pl_items == 1
+                        && state.pl_id.is_empty()
+                        && state.sync,
                 });
                 if let Ok(path) = std::env::var("AWITIZE_SMOKE_OUT") {
                     let _ = std::fs::write(path, serde_json::to_vec_pretty(&summary).unwrap_or_default());
@@ -2025,11 +2241,42 @@ impl App {
             }
             31 if reach(1200) => {
                 self.close_sync();
-                state.stage = 15;
+                self.menu_open = true;
+                state.stage = 32;
                 state.mark = Instant::now();
             }
-            15 if reach(1600) => {
+            32 if reach(1500) => {
+                self.request_shot(ctx, "17-account");
+                state.stage = 33;
+                state.mark = Instant::now();
+            }
+            33 if reach(1200) => {
+                self.menu_open = false;
+                self.screen = Screen::Gate;
+                state.stage = 34;
+                state.mark = Instant::now();
+            }
+            34 if reach(1500) => {
+                self.request_shot(ctx, "18-gate");
+                state.stage = 36;
+                state.mark = Instant::now();
+            }
+            36 if reach(1200) => {
+                state.stage = 35;
+            }
+            35 => {
+                let (maximized, monitor, inner) = ctx.input(|i| {
+                    let vp = i.viewport();
+                    (
+                        vp.maximized,
+                        vp.monitor_size.map(|m| [m.x, m.y]),
+                        vp.inner_rect.map(|r| [r.width(), r.height()]),
+                    )
+                });
                 let summary = serde_json::json!({
+                    "maximized": maximized,
+                    "monitor": monitor,
+                    "inner": inner,
                     "shots": state.shots,
                     "dir": self.shot_dir.display().to_string(),
                     "results": self.search_items.len(),
@@ -2123,14 +2370,39 @@ impl App {
                                 Pos2::new(rect.center().x, rect.top() + 68.0),
                                 Vec2::splat(96.0),
                             );
-                            ui.painter().circle_filled(face.center(), 48.0, color);
-                            ui.painter().text(
-                                face.center(),
-                                Align2::CENTER_CENTER,
-                                profile.name.chars().next().unwrap_or('?').to_uppercase().to_string(),
-                                FontId::proportional(36.0),
-                                Color32::WHITE,
-                            );
+                            let photo = profile
+                                .photo
+                                .as_ref()
+                                .map(|f| self.dir.join("photos").join(f));
+                            let tex = self.art.local(ui.ctx(), &self.jobs, photo.as_deref());
+                            match tex {
+                                Some(tex) => {
+                                    egui::Image::new(&tex)
+                                        .corner_radius(CornerRadius::same(48))
+                                        .paint_at(ui, face);
+                                }
+                                None => {
+                                    ui.painter().circle_filled(face.center(), 48.0, color);
+                                    ui.painter().text(
+                                        face.center(),
+                                        Align2::CENTER_CENTER,
+                                        profile.name.chars().next().unwrap_or('?').to_uppercase().to_string(),
+                                        FontId::proportional(36.0),
+                                        Color32::WHITE,
+                                    );
+                                }
+                            }
+                            if resp.hovered() {
+                                let btn = Rect::from_center_size(
+                                    Pos2::new(face.right() - 10.0, face.bottom() - 10.0),
+                                    Vec2::splat(30.0),
+                                );
+                                ui.painter().circle_filled(btn.center(), 15.0, p.elev);
+                                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(btn));
+                                if ui::icon_button(&mut child, &p, Icon::Photo, 15.0, p.text).clicked() {
+                                    self.pick_photo(profile.id.clone());
+                                }
+                            }
                             ui.painter().text(
                                 Pos2::new(rect.center().x, rect.bottom() - 28.0),
                                 Align2::CENTER_CENTER,
@@ -2201,9 +2473,34 @@ impl App {
                             let enter = edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             submit = ui.button("Create").clicked() || enter || edit.lost_focus();
                         });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(2.0);
+                            for color in crate::store::PROFILE_COLORS {
+                                let picked = self.gate_color.unwrap_or([0, 0, 0]) == color;
+                                let (dot, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                                ui.painter().circle_filled(
+                                    dot.center(),
+                                    9.0,
+                                    Color32::from_rgb(color[0], color[1], color[2]),
+                                );
+                                if picked {
+                                    ui.painter().circle_stroke(dot.center(), 12.0, Stroke::new(1.5_f32, p.text));
+                                }
+                                if resp.clicked() {
+                                    self.gate_color = Some(color);
+                                }
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                            }
+                        });
                         if submit {
                             let cleaned = if name.trim().is_empty() { "Listener".to_string() } else { name.trim().to_string() };
-                            self.store.create_profile(&cleaned);
+                            let id = self.store.create_profile(&cleaned);
+                            if let Some(color) = self.gate_color.take() {
+                                self.store.set_profile_color(&id, color);
+                            }
                             let _ = self.store.save(&self.dir);
                             self.screen = Screen::Main;
                             self.ensure_explore();
@@ -2348,14 +2645,24 @@ impl App {
                 if let Some(profile) = self.store.active_profile().cloned() {
                     let color = Color32::from_rgb(profile.color[0], profile.color[1], profile.color[2]);
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                    ui.painter().circle_filled(rect.center(), 15.0, color);
-                    ui.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        profile.name.chars().next().unwrap_or('?').to_uppercase().to_string(),
-                        FontId::proportional(13.0),
-                        Color32::WHITE,
-                    );
+                    let photo = profile.photo.as_ref().map(|f| self.dir.join("photos").join(f));
+                    match self.art.local(ui.ctx(), &self.jobs, photo.as_deref()) {
+                        Some(tex) => {
+                            egui::Image::new(&tex)
+                                .corner_radius(CornerRadius::same(15))
+                                .paint_at(ui, rect);
+                        }
+                        None => {
+                            ui.painter().circle_filled(rect.center(), 15.0, color);
+                            ui.painter().text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                profile.name.chars().next().unwrap_or('?').to_uppercase().to_string(),
+                                FontId::proportional(13.0),
+                                Color32::WHITE,
+                            );
+                        }
+                    }
                     ui.vertical(|ui| {
                         ui.label(RichText::new(ui::truncate(&profile.name, 16)).size(13.0).color(p.text));
                         ui.label(RichText::new("Switch profile").size(11.0).color(p.text_dim));
@@ -2389,6 +2696,9 @@ impl App {
                     }
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if ui::icon_button(ui, &p, Icon::Dots, 16.0, p.text_dim).clicked() {
+                        self.menu_open = !self.menu_open;
                     }
                 });
             });
@@ -3189,6 +3499,103 @@ impl App {
     }
 
 
+    /// The reference's account menu: sync, backend health, cache reset and the
+    /// profile actions, reachable from the sidebar footer.
+    fn account_menu(&mut self, ctx: &egui::Context) {
+        if !self.menu_open {
+            return;
+        }
+        let p = self.palette();
+        let mut close = false;
+        let mut rows: Vec<(Icon, String, u8)> = vec![
+            (Icon::Phone, "Sync with phone".to_string(), 0),
+            (Icon::Refresh, "Check backend".to_string(), 0),
+            (Icon::Trash, "Clear caches".to_string(), 0),
+        ];
+        let photo = self.store.active_profile().map(|p| p.photo.is_some()).unwrap_or(false);
+        rows.push((Icon::Photo, if photo { "Change profile photo" } else { "Add profile photo" }.to_string(), 1));
+        if photo {
+            rows.push((Icon::Close, "Remove photo".to_string(), 1));
+        }
+        rows.push((Icon::UserRound, "Manage profiles".to_string(), 2));
+
+        egui::Area::new(egui::Id::new("account-menu"))
+            .anchor(Align2::LEFT_BOTTOM, Vec2::new(14.0, -84.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(p.elev)
+                    .corner_radius(CornerRadius::same(12))
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .inner_margin(Margin::symmetric(6, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(232.0);
+                        let mut last_section = 0;
+                        for (icon, label, section) in rows {
+                            if section != last_section {
+                                last_section = section;
+                                let cut = ui.cursor();
+                                ui.painter().hline(
+                                    cut.left()..=cut.right() + ui.available_width(),
+                                    cut.top() + 3.0,
+                                    Stroke::new(1.0_f32, p.border),
+                                );
+                                ui.add_space(6.0);
+                            }
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(232.0, 32.0), Sense::click());
+                            if resp.hovered() {
+                                ui.painter().rect_filled(rect, CornerRadius::same(7), p.bg_hover);
+                            }
+                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                                Pos2::new(rect.left() + 9.0, rect.top()),
+                                Vec2::new(16.0, 32.0),
+                            )));
+                            ui::icon(&mut child, icon, 15.0, p.text_dim);
+                            ui.painter().text(
+                                Pos2::new(rect.left() + 34.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                &label,
+                                FontId::proportional(13.0),
+                                p.text,
+                            );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                close = true;
+                                match label.as_str() {
+                                    "Sync with phone" => {
+                                        self.sync_open = true;
+                                        self.open_sync();
+                                    }
+                                    "Check backend" => self.acts.push(Act::CheckHealth),
+                                    "Clear caches" => self.acts.push(Act::ClearCaches),
+                                    "Remove photo" => {
+                                        if let Some(profile) = self.store.active_profile() {
+                                            let id = profile.id.clone();
+                                            self.store.set_profile_photo(&id, None);
+                                            let _ = self.store.save(&self.dir);
+                                            self.info("Photo removed.");
+                                        }
+                                    }
+                                    "Manage profiles" => self.screen = Screen::Gate,
+                                    _ => {
+                                        if let Some(profile) = self.store.active_profile() {
+                                            let id = profile.id.clone();
+                                            self.pick_photo(id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+        if close {
+            self.menu_open = false;
+        }
+    }
+
     fn theme_picker(&mut self, ctx: &egui::Context) {
         if !self.theme_open {
             return;
@@ -3560,6 +3967,14 @@ impl App {
                                 self.acts.push(Act::Play(first));
                             }
                         }
+                        let label = if self.bulk_total > 0 {
+                            format!("Saving {}/{}", self.bulk_done.min(self.bulk_total), self.bulk_total)
+                        } else {
+                            "Download all".to_string()
+                        };
+                        if ui::chip_icon(ui, &p, Icon::Download, &label, false).clicked() {
+                            self.acts.push(Act::SaveAll(detail.tracks.clone()));
+                        }
                     });
                 });
             });
@@ -3681,6 +4096,45 @@ impl App {
         }
     }
 
+    /// Opens the native picker, then squares and downscales the choice on a
+    /// worker thread so the UI never decodes a camera-sized JPEG.
+    fn pick_photo(&mut self, id: String) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose a profile photo")
+            .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
+            .pick_file()
+        else {
+            return;
+        };
+        let dir = self.dir.join("photos");
+        let name = format!("{id}.png");
+        let jobs = self.jobs.sender();
+        self.jobs.spawn(move |_| {
+            let result = square_photo(&path, &dir, &name);
+            let _ = jobs.send(Msg::Photo { id, result });
+        });
+    }
+
+    /// Kicks one offline download off the UI thread; `save_queue` drains the
+    /// rest of a "Download all" run as each one lands.
+    fn start_save(&mut self, vid: String) {
+        self.saving = Some(vid.clone());
+        let api = self.api.clone();
+        self.jobs.spawn(move |tx| {
+            let res = api.offline_save(&vid);
+            let _ = tx.send(Msg::Saved { video_id: vid, result: res });
+        });
+    }
+
+    fn create_playlist(&mut self, name: &str, item: Option<Item>) {
+        let name = if name.trim().is_empty() { "New playlist" } else { name.trim() };
+        let items = item.into_iter().collect();
+        if self.store.add_playlist(name, items).is_some() {
+            let _ = self.store.save(&self.dir);
+            self.ok("Playlist created.");
+        }
+    }
+
     fn playlist_dialog(&mut self, ctx: &egui::Context) {
         let Some(item) = self.dialog_playlist.clone() else { return };
         let p = self.palette();
@@ -3704,18 +4158,8 @@ impl App {
                 }
                 ui.add_space(6.0);
                 let enter = edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let submit = ui.button("Create").clicked() || enter;
-                if submit {
-                    let name = if self.dialog_name.trim().is_empty() {
-                        "New playlist".to_string()
-                    } else {
-                        self.dialog_name.trim().to_string()
-                    };
-                    let items = item.clone().into_iter().collect();
-                    if self.store.add_playlist(&name, items).is_some() {
-                        let _ = self.store.save(&self.dir);
-                        self.ok("Playlist created.");
-                    }
+                if ui.button("Create").clicked() || enter {
+                    self.create_playlist(&self.dialog_name.clone(), item);
                     self.dialog_playlist = None;
                 }
             });
@@ -3840,17 +4284,46 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.maximise_pending {
-            // Maximized is requested in the viewport builder; this only catches
-            // the case where the window manager ignored it, and never fights a
-            // window the user has already resized themselves.
-            let maximized = ctx.input(|i| i.viewport().maximized);
-            if maximized == Some(true) {
-                self.maximise_pending = false;
-            } else if self.frames > 6 {
-                self.maximise_pending = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            // `viewport().maximized` only echoes what we asked for — on Windows
+            // the request can be dropped while the flag still reads true, which
+            // is how the window used to open at 1200x760 on a 1360px screen. So
+            // judge it by measured geometry, then escalate: maximize again, and
+            // as a last resort size the window to the monitor itself.
+            let (monitor, inner) = ctx.input(|i| {
+                let vp = i.viewport();
+                (vp.monitor_size, vp.inner_rect)
+            });
+            if let (Some(monitor), Some(inner)) = (monitor, inner) {
+                let filled = inner.width() >= monitor.x * 0.93 && inner.height() >= monitor.y * 0.82;
+                if filled {
+                    self.maximise_pending = false;
+                } else {
+                    // Some Windows sessions drop the maximize request entirely,
+                    // so escalate on a clock (idle frames are 400 ms apart):
+                    // ask again, then size the window to the screen ourselves.
+                    ctx.request_repaint();
+                    let t = self.max_start.elapsed();
+                    if t > Duration::from_millis(400) && self.max_step == 0 {
+                        self.max_step = 1;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                    } else if t > Duration::from_millis(900) && self.max_step == 1 {
+                        self.max_step = 2;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                    } else if t > Duration::from_millis(1400) && self.max_step == 2 {
+                        self.max_step = 3;
+                        let screen = screen_size().unwrap_or((monitor.x, monitor.y));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::ZERO));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                            screen.0,
+                            (screen.1 - 40.0).max(600.0),
+                        )));
+                    } else if t > Duration::from_secs(4) {
+                        self.maximise_pending = false;
+                    }
+                }
             }
-            self.frames += 1;
         }
         self.take_shot(ctx);
         self.art.tick();
@@ -3903,6 +4376,7 @@ impl eframe::App for App {
                     });
             }
             self.theme_picker(ctx);
+            self.account_menu(ctx);
             self.context_menu(ctx);
             self.playlist_dialog(ctx);
         }
@@ -3913,3 +4387,36 @@ impl eframe::App for App {
         }
     }
 }
+
+#[cfg(test)]
+mod photo_tests {
+    use super::square_photo;
+
+    #[test]
+    fn centre_crops_and_scales_a_profile_photo() {
+        let dir = std::env::temp_dir().join(format!("awitize-photo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("in.png");
+        image::RgbImage::from_fn(400, 300, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 128]))
+            .save(&src)
+            .unwrap();
+
+        let name = square_photo(&src, &dir.join("photos"), "p1.png").unwrap();
+        assert_eq!(name.as_deref(), Some("p1.png"));
+
+        let out = image::open(dir.join("photos").join("p1.png")).unwrap();
+        assert_eq!((out.width(), out.height()), (256, 256));
+    }
+
+    #[test]
+    fn rejects_a_file_that_is_not_an_image() {
+        let dir = std::env::temp_dir().join(format!("awitize-photo-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("notes.txt");
+        std::fs::write(&src, b"not an image").unwrap();
+        assert!(square_photo(&src, &dir, "p2.png").is_err());
+    }
+}
+

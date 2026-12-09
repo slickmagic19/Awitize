@@ -29,6 +29,8 @@ pub enum Msg {
     Update(Result<crate::updater::UpdateInfo, String>),
     UpdateProgress { received: u64, total: u64 },
     UpdateReady(Result<std::path::PathBuf, String>),
+    Health(Result<bool, String>),
+    Photo { id: String, result: Result<Option<String>, String> },
 }
 
 pub struct Jobs {

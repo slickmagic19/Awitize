@@ -46,6 +46,8 @@ pub struct Profile {
     #[serde(default)]
     pub color: [u8; 3],
     #[serde(default)]
+    pub photo: Option<String>,
+    #[serde(default)]
     pub data: ProfileData,
 }
 
@@ -164,6 +166,7 @@ impl Store {
             id: id.clone(),
             name: name.trim().to_string(),
             color: PROFILE_COLORS[n % PROFILE_COLORS.len()],
+            photo: None,
             data: ProfileData::default(),
         });
         self.settings.active = Some(id.clone());
@@ -173,6 +176,18 @@ impl Store {
     pub fn select_profile(&mut self, id: &str) {
         if self.profiles.iter().any(|p| p.id == id) {
             self.settings.active = Some(id.to_string());
+        }
+    }
+
+    pub fn set_profile_photo(&mut self, id: &str, photo: Option<String>) {
+        if let Some(profile) = self.profiles.iter_mut().find(|p| p.id == id) {
+            profile.photo = photo;
+        }
+    }
+
+    pub fn set_profile_color(&mut self, id: &str, color: [u8; 3]) {
+        if let Some(profile) = self.profiles.iter_mut().find(|p| p.id == id) {
+            profile.color = color;
         }
     }
 

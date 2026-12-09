@@ -133,6 +133,14 @@ impl Api {
         self.get_json(&path)
     }
 
+    /// `Ok(true)` when the sidecar reports itself healthy, `Ok(false)` when it
+    /// answers but is unhappy, `Err` when it cannot be reached at all.
+    pub fn health(&self) -> Result<bool, String> {
+        let res = self.http.get(format!("{}/health", self.base)).send().map_err(|e| e.to_string())?;
+        let body: serde_json::Value = res.json().map_err(|e| e.to_string())?;
+        Ok(body.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
+    }
+
     pub fn offline_list(&self) -> Result<Vec<OfflineItem>, String> {
         Ok(self.get_json::<OfflineList>("/offline/list")?.items)
     }

@@ -3,6 +3,7 @@
 // active palette, so theme swaps repaint every widget.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, TextureHandle,
@@ -72,6 +73,37 @@ impl Art {
             });
         }
         None
+    }
+
+    /// A cover straight off disk (profile photos), sharing the network covers'
+    /// cache and eviction so a photo costs no extra bookkeeping.
+    pub fn local(&mut self, ctx: &egui::Context, jobs: &Jobs, path: Option<&Path>) -> Option<TextureHandle> {
+        let path = path.filter(|p| p.exists())?;
+        let key = format!("file:{}", path.display());
+        self.used.insert(key.clone(), self.frame);
+        if let Some(hit) = self.textures.get(&key) {
+            return hit.clone();
+        }
+        if !self.pending.contains(&key) {
+            self.pending.insert(key.clone());
+            let file = path.to_path_buf();
+            let ctx = ctx.clone();
+            jobs.spawn(move |tx| {
+                if let Ok(bytes) = std::fs::read(&file) {
+                    ctx.request_repaint();
+                    let _ = tx.send(Msg::Artwork { url: key.clone(), bytes });
+                }
+            });
+        }
+        None
+    }
+
+    /// Drops every decoded cover; the next frame refetches what is on screen.
+    pub fn clear(&mut self) {
+        self.textures.clear();
+        self.used.clear();
+        self.pending.clear();
+        self.bytes = 0;
     }
 
     /// Once a frame: ages the cache and frees the least recently drawn covers.
@@ -214,6 +246,8 @@ pub enum Icon {
     Refresh,
     Notes,
     Clock,
+    Photo,
+    Pencil,
     Logo,
 }
 
@@ -256,6 +290,8 @@ impl Icon {
             Icon::Refresh => "refresh-cw",
             Icon::Notes => "eighth-note",
             Icon::Clock => "clock-3",
+            Icon::Photo => "image-plus",
+            Icon::Pencil => "pencil",
             Icon::Logo => "audio-lines",
         }
     }
@@ -371,6 +407,35 @@ pub fn transport_button(ui: &mut Ui, palette: &Palette, spec: TransportButton<'_
 }
 
 // ---------------------------------------------------------------- widgets
+
+pub fn chip_icon(ui: &mut Ui, palette: &Palette, icon: Icon, text: &str, selected: bool) -> Response {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), regular(13.0), palette.text);
+    let size = Vec2::new(galley.size().x + 56.0, 36.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let bg = if selected {
+        palette.brand
+    } else if resp.hovered() {
+        palette.bg_hover
+    } else {
+        palette.bg_raise
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(18), bg);
+    if !selected {
+        let stroke = if resp.hovered() { palette.brand } else { palette.border };
+        ui.painter().rect_stroke(rect, CornerRadius::same(18), Stroke::new(1.0_f32, stroke), egui::StrokeKind::Inside);
+    }
+    let ink = if selected { Color32::WHITE } else { palette.text };
+    paint_icon(ui.painter(), icon, Pos2::new(rect.left() + 21.0, rect.center().y), 14.0, ink);
+    ui.painter().galley(
+        Pos2::new(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        ink,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
 
 pub fn chip(ui: &mut Ui, palette: &Palette, text: &str, selected: bool) -> Response {
     let font = regular(13.0);
