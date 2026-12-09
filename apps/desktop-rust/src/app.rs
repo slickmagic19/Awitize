@@ -1875,6 +1875,10 @@ impl App {
             }
             30 if reach(2500) => {
                 self.request_shot(ctx, "16-sync");
+                state.stage = 31;
+                state.mark = Instant::now();
+            }
+            31 if reach(1200) => {
                 self.close_sync();
                 state.stage = 15;
                 state.mark = Instant::now();
