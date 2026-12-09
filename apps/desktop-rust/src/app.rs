@@ -31,6 +31,9 @@ fn qr_matrix(text: &str) -> Option<Vec<Vec<bool>>> {
     Some(rows)
 }
 
+/// Long lists materialise a page at a time as you scroll, the way the rails do.
+const LIST_PAGE: usize = 40;
+
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum SyncPhase {
     Idle,
@@ -246,6 +249,7 @@ pub struct App {
     search_focus: bool,
     search_rect: Option<[f32; 4]>,
     row_rect: Option<[f32; 4]>,
+    rows_shown: usize,
     banner: String,
 
     detail: Option<Detail>,
@@ -332,6 +336,7 @@ impl App {
             search_focus: false,
             search_rect: None,
             row_rect: None,
+            rows_shown: LIST_PAGE,
             banner: String::new(),
             detail: None,
             detail_seq: 0,
@@ -465,6 +470,7 @@ impl App {
         if q.is_empty() {
             return;
         }
+        self.rows_shown = LIST_PAGE;
         self.store.push_history(&q);
         let _ = self.store.save(&self.dir);
         self.search_seq += 1;
@@ -2688,8 +2694,10 @@ impl App {
 
     fn item_rows(&mut self, ui: &mut egui::Ui, items: &[Item], _kind: Option<&str>) {
         let p = self.palette();
+        ui.spacing_mut().item_spacing.y = 2.0;
         let mut play_at: Option<usize> = None;
-        for (idx, item) in items.iter().enumerate() {
+        let shown = self.rows_shown.min(items.len());
+        for (idx, item) in items.iter().take(shown).enumerate() {
             let playing = self
                 .current
                 .as_ref()
@@ -2715,6 +2723,24 @@ impl App {
                 self.acts.push(Act::PlayList(items.to_vec(), idx));
             } else {
                 self.acts.push(Act::Play(items[idx].clone()));
+            }
+        }
+        if shown < items.len() {
+            let last = ui.min_rect();
+            let reached = ui.clip_rect().bottom() + 240.0 > last.bottom();
+            if reached {
+                self.rows_shown = (shown + LIST_PAGE).min(items.len());
+                ui.ctx().request_repaint();
+            } else {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let more = items.len() - shown;
+                    ui.label(
+                        RichText::new(format!("Loading the next {more}…"))
+                            .font(ui::regular(12.0))
+                            .color(p.text_dim),
+                    );
+                });
             }
         }
     }
@@ -2831,18 +2857,89 @@ impl App {
     fn player_bar(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
         let full = ui.available_rect_before_wrap();
-        let centre_w = 560.0_f32.min(full.width() * 0.48);
-        let side_w = ((full.width() - centre_w) * 0.5).max(220.0);
-        let left_w = side_w;
-        let right_w = side_w;
         let current = self.current.clone();
+        let cy = full.center().y;
 
-        // left: artwork, title, like
-        let left_rect = Rect::from_min_size(full.min, Vec2::new(left_w, full.height()));
-        let mut left = ui.new_child(egui::UiBuilder::new().max_rect(left_rect.shrink2(Vec2::new(16.0, 6.0))));
-        left.horizontal_centered(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
-            let mut art_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        // Transport is placed by arithmetic, not by nested layouts: every button
+        // shares one baseline, so the row cannot drift by a few pixels.
+        let play = 40.0;
+        let btn = 34.0;
+        let gap = 10.0;
+        let row_w = btn * 4.0 + play + gap * 4.0;
+        let mut x = full.center().x - row_w * 0.5 + btn * 0.5;
+
+        if ui::transport_button(ui, &p, x, cy - 1.0, btn, Icon::Shuffle, 17.0, if self.shuffle { p.brand } else { p.text_dim }, "t-shuffle") {
+            self.shuffle = !self.shuffle;
+        }
+        x += btn * 0.5 + gap + btn * 0.5;
+        if ui::transport_button(ui, &p, x, cy - 1.0, btn, Icon::Prev, 20.0, p.text, "t-prev") {
+            self.acts.push(Act::Prev);
+        }
+        x += btn * 0.5 + gap + play * 0.5;
+        let play_rect = Rect::from_center_size(Pos2::new(x, cy - 1.0), Vec2::splat(play));
+        let play_resp = ui.interact(play_rect, ui.id().with("t-play"), Sense::click());
+        let hovered = play_resp.hovered();
+        ui.painter()
+            .circle_filled(play_rect.center(), play * 0.5, if hovered { p.brand_hover } else { p.brand });
+        let glyph = if self.playing { Icon::Pause } else { Icon::Play };
+        ui::paint_icon(ui.painter(), glyph, play_rect.center(), 20.0, Color32::WHITE);
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if play_resp.clicked() {
+            self.acts.push(Act::TogglePlay);
+        }
+        x += play * 0.5 + gap + btn * 0.5;
+        if ui::transport_button(ui, &p, x, cy - 1.0, btn, Icon::Next, 20.0, p.text, "t-next") {
+            self.acts.push(Act::Next);
+        }
+        x += btn * 0.5 + gap + btn * 0.5;
+        if ui::transport_button(ui, &p, x, cy - 1.0, btn, Icon::Repeat, 17.0, if self.repeat { p.brand } else { p.text_dim }, "t-repeat") {
+            self.repeat = !self.repeat;
+        }
+
+        // Seek row: elapsed on the left of the bar, remaining on the right.
+        let total = self
+            .duration
+            .max(current.as_ref().and_then(|c| c.duration_secs()).unwrap_or(0.0));
+        let frac = if total > 0.0 { (self.position / total) as f32 } else { 0.0 };
+        let seek_w = (full.width() * 0.34).clamp(180.0, 480.0);
+        let seek_y = cy + 21.0;
+        let seek_rect = Rect::from_center_size(Pos2::new(full.center().x, seek_y), Vec2::new(seek_w, 16.0));
+        ui.painter().text(
+            Pos2::new(seek_rect.left() - 10.0, seek_rect.center().y),
+            Align2::RIGHT_CENTER,
+            fmt_secs(self.position),
+            ui::regular(11.5),
+            p.text_dim,
+        );
+        let resp = ui::progress_bar(ui, &p, frac, seek_w, 4.0);
+        let bar_rect = Rect::from_center_size(seek_rect.center(), Vec2::new(seek_w, 4.0));
+        let hit = ui.interact(
+            Rect::from_center_size(seek_rect.center(), Vec2::new(seek_w, 16.0)),
+            ui.id().with("seek"),
+            Sense::click_and_drag(),
+        );
+        let _ = resp;
+        if (hit.clicked() || hit.dragged()) && total > 0.0 {
+            if let Some(pos) = hit.interact_pointer_pos() {
+                let f = ((pos.x - bar_rect.left()) / bar_rect.width()).clamp(0.0, 1.0);
+                self.acts.push(Act::Seek(f as f64 * total));
+            }
+        }
+        ui.painter().text(
+            Pos2::new(seek_rect.right() + 10.0, seek_rect.center().y),
+            Align2::LEFT_CENTER,
+            fmt_secs(total),
+            ui::regular(11.5),
+            p.text_dim,
+        );
+
+        // ---- left: artwork, titles, like
+        let left_x = full.left() + 16.0;
+        let art_rect = Rect::from_min_size(Pos2::new(left_x, cy - 28.0), Vec2::splat(56.0));
+        {
+            let mut art_ui = ui.new_child(egui::UiBuilder::new().max_rect(art_rect));
             ui::art_square(
                 &mut art_ui,
                 &mut self.art,
@@ -2855,116 +2952,71 @@ impl App {
                     rounding: 6,
                 },
             );
-            ui.add_space(12.0);
-            ui.vertical(|ui| {
-                ui.add_space(4.0);
-                let title = current
-                    .as_ref()
-                    .map(|c| c.title().to_string())
-                    .unwrap_or_else(|| "Nothing playing".to_string());
-                ui.label(RichText::new(ui::truncate(&title, 26)).font(ui::bold(14.0)).color(p.text));
-                let sub = current.as_ref().map(|c| c.artist_line()).unwrap_or_default();
-                let sub = if sub.is_empty() { "—".to_string() } else { sub };
-                ui.label(RichText::new(ui::truncate(&sub, 26)).size(11.5).color(p.text_dim));
-            });
-            if let Some(item) = current.clone() {
-                ui.add_space(4.0);
-                let liked = item.video_id.as_deref().map(|v| self.store.is_liked(v)).unwrap_or(false);
-                let glyph = if liked { Icon::HeartFilled } else { Icon::Heart };
-                if ui::icon_button(ui, &p, glyph, 17.0, if liked { p.brand } else { p.text_dim }).clicked() {
-                    self.acts.push(Act::Like(item.clone()));
-                }
+        }
+        let text_left = art_rect.right() + 12.0;
+        let text_right = (full.left() + full.width() * 0.5 - row_w * 0.5 - 60.0).max(text_left + 90.0);
+        let chars = ((text_right - text_left) / 6.9).max(6.0) as usize;
+        let title = current
+            .as_ref()
+            .map(|c| c.title().to_string())
+            .unwrap_or_else(|| "Nothing playing".to_string());
+        let sub = current
+            .as_ref()
+            .map(|c| c.artist_line())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "—".to_string());
+        ui.painter().text(
+            Pos2::new(text_left, cy - 9.0),
+            Align2::LEFT_CENTER,
+            ui::truncate(&title, chars),
+            ui::bold(14.0),
+            if current.is_some() { p.text } else { p.text_dim },
+        );
+        ui.painter().text(
+            Pos2::new(text_left, cy + 10.0),
+            Align2::LEFT_CENTER,
+            ui::truncate(&sub, chars),
+            ui::regular(12.5),
+            p.text_dim,
+        );
+        if let Some(item) = current.clone() {
+            let liked = item.video_id.as_deref().map(|v| self.store.is_liked(v)).unwrap_or(false);
+            let like_x = text_right + 20.0;
+            let glyph = if liked { Icon::HeartFilled } else { Icon::Heart };
+            let tint = if liked { p.brand } else { p.text_dim };
+            if ui::transport_button(ui, &p, like_x, cy, 32.0, glyph, 17.0, tint, "t-like") {
+                self.acts.push(Act::Like(item.clone()));
+            }
+        }
+
+        // ---- right: volume, queue, lyrics
+        let right_edge = full.right() - 16.0;
+        if ui::transport_button(ui, &p, right_edge - 17.0, cy, 34.0, if self.store.settings.volume <= 0.001 { Icon::VolumeMute } else { Icon::Volume }, 17.0, p.text_dim, "t-vol") {
+            self.acts.push(Act::ToggleMute);
+        }
+        let slider_w = 84.0;
+        let slider_rect = Rect::from_center_size(
+            Pos2::new(right_edge - 34.0 - slider_w * 0.5, cy),
+            Vec2::new(slider_w, 20.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(slider_rect), |ui| {
+            ui.spacing_mut().slider_width = slider_w - 8.0;
+            let mut vol = self.store.settings.volume;
+            if ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false)).changed() {
+                self.acts.push(Act::SetVolume(vol));
             }
         });
-
-        // centre: transport over the seek bar
-        let centre_rect = Rect::from_min_max(
-            Pos2::new(full.min.x + left_w, full.min.y),
-            Pos2::new(full.max.x - right_w, full.max.y),
-        );
-        let mut centre = ui.new_child(egui::UiBuilder::new().max_rect(centre_rect.shrink2(Vec2::new(8.0, 4.0))));
-        let button_w = 18.0 * 4.0 + 40.0 + 8.0 * 4.0 + 30.0;
-        centre.vertical_centered(|ui| {
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                let pad = ((centre_rect.width() - button_w) * 0.5).max(0.0);
-                ui.add_space(pad);
-                if ui::icon_button(ui, &p, Icon::Shuffle, 16.0, if self.shuffle { p.brand } else { p.text_dim }).clicked() {
-                    self.shuffle = !self.shuffle;
-                }
-                ui.add_space(4.0);
-                if ui::icon_button(ui, &p, Icon::Prev, 18.0, p.text).clicked() {
-                    self.acts.push(Act::Prev);
-                }
-                ui.add_space(4.0);
-                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
-                let hovered = resp.hovered();
-                ui.painter().circle_filled(rect.center(), 19.0, if hovered { p.brand_hover } else { p.brand });
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                let glyph = if self.playing { Icon::Pause } else { Icon::Play };
-                ui::icon(&mut child, glyph, 17.0, Color32::WHITE);
-                if resp.clicked() {
-                    self.acts.push(Act::TogglePlay);
-                }
-                ui.add_space(4.0);
-                if ui::icon_button(ui, &p, Icon::Next, 18.0, p.text).clicked() {
-                    self.acts.push(Act::Next);
-                }
-                ui.add_space(4.0);
-                if ui::icon_button(ui, &p, Icon::Repeat, 16.0, if self.repeat { p.brand } else { p.text_dim }).clicked() {
-                    self.repeat = !self.repeat;
-                }
-            });
-
-            let total = self
-                .duration
-                .max(current.as_ref().and_then(|c| c.duration_secs()).unwrap_or(0.0));
-            let frac = if total > 0.0 { (self.position / total) as f32 } else { 0.0 };
-            ui.horizontal(|ui| {
-                ui.add_space(6.0);
-                ui.label(RichText::new(fmt_secs(self.position)).font(ui::regular(11.5)).color(p.text_dim));
-                ui.add_space(6.0);
-                let width = (ui.available_width() - 60.0).max(120.0);
-                let resp = ui::progress_bar(ui, &p, frac, width, 4.0);
-                if resp.dragged() || resp.clicked() {
-                    if let Some(pos) = resp.interact_pointer_pos() {
-                        let f = ((pos.x - resp.rect.left()) / resp.rect.width()).clamp(0.0, 1.0);
-                        self.acts.push(Act::Seek(f as f64 * total));
-                    }
-                }
-                ui.add_space(6.0);
-                ui.label(RichText::new(fmt_secs(total)).font(ui::regular(11.5)).color(p.text_dim));
-            });
-        });
-
-        // right: queue, lyrics, volume
-        let right_rect = Rect::from_min_max(Pos2::new(full.max.x - right_w, full.min.y), full.max);
-        let mut right = ui.new_child(egui::UiBuilder::new().max_rect(right_rect.shrink2(Vec2::new(10.0, 6.0))));
-        right.horizontal_centered(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(6.0);
-                if ui::icon_button(ui, &p, Icon::Volume, 18.0, p.text_dim).clicked() {
-                    self.acts.push(Act::ToggleMute);
-                }
-                ui.spacing_mut().slider_width = 74.0;
-                let mut vol = self.store.settings.volume;
-                let resp = ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false));
-                if resp.changed() {
-                    self.acts.push(Act::SetVolume(vol));
-                }
-                ui.add_space(10.0);
-                if ui::icon_button(ui, &p, Icon::Queue, 18.0, if self.queue_open { p.brand } else { p.text_dim }).clicked() {
-                    self.queue_open = !self.queue_open;
-                }
-                ui.add_space(6.0);
-                if ui::icon_button(ui, &p, Icon::Lyrics, 18.0, if self.lyrics_open { p.brand } else { p.text_dim }).clicked() {
-                    self.lyrics_open = !self.lyrics_open;
-                    if self.lyrics_open && self.lyrics.is_none() {
-                        self.request_lyrics();
-                    }
-                }
-            });
-        });
+        let mut rx = right_edge - 34.0 - slider_w - 30.0;
+        if ui::transport_button(ui, &p, rx, cy, 34.0, Icon::Queue, 17.0, if self.queue_open { p.brand } else { p.text_dim }, "t-queue") {
+            self.queue_open = !self.queue_open;
+        }
+        rx -= 36.0;
+        if ui::transport_button(ui, &p, rx, cy, 34.0, Icon::Lyrics, 17.0, if self.lyrics_open { p.brand } else { p.text_dim }, "t-lyrics") {
+            self.lyrics_open = !self.lyrics_open;
+            if self.lyrics_open && self.lyrics.is_none() {
+                self.request_lyrics();
+            }
+        }
     }
 
 
@@ -3086,26 +3138,60 @@ impl App {
                 ui.add_space(6.0);
                 let queue = std::mem::take(&mut self.queue);
                 ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     for (i, item) in queue.iter().enumerate() {
                         let current = i == self.queue_idx;
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::click());
                         if current {
+                            ui.painter().rect_filled(rect, CornerRadius::same(6), p.bg_raise);
+                        } else if resp.hovered() {
                             ui.painter().rect_filled(rect, CornerRadius::same(6), p.bg_hover);
                         }
+                        let art_rect = Rect::from_min_size(
+                            Pos2::new(rect.left() + 6.0, rect.center().y - 20.0),
+                            Vec2::splat(40.0),
+                        );
+                        let mut art_ui = ui.new_child(egui::UiBuilder::new().max_rect(art_rect));
+                        ui::art_square(
+                            &mut art_ui,
+                            &mut self.art,
+                            &p,
+                            &self.jobs,
+                            ui::Artwork {
+                                url: item.artwork.as_deref(),
+                                label: item.title(),
+                                size: 40.0,
+                                rounding: 5,
+                            },
+                        );
+                        let text_left = art_rect.right() + 10.0;
+                        let dur = item.duration_label();
+                        let text_right = rect.right() - if dur.is_empty() { 8.0 } else { 46.0 };
+                        let chars = ((text_right - text_left) / 6.8).max(6.0) as usize;
                         ui.painter().text(
-                            Pos2::new(rect.left() + 10.0, rect.center().y - 7.0),
+                            Pos2::new(text_left, rect.center().y - 8.0),
                             Align2::LEFT_CENTER,
-                            ui::truncate(item.title(), 30),
+                            ui::truncate(item.title(), chars),
                             if current { ui::bold(13.5) } else { ui::regular(13.5) },
                             if current { p.brand } else { p.text },
                         );
                         ui.painter().text(
-                            Pos2::new(rect.left() + 10.0, rect.center().y + 9.0),
+                            Pos2::new(text_left, rect.center().y + 9.0),
                             Align2::LEFT_CENTER,
-                            ui::truncate(&item.artist_line(), 30),
+                            ui::truncate(&item.artist_line(), chars),
                             ui::regular(11.5),
                             p.text_dim,
                         );
+                        if !dur.is_empty() {
+                            ui.painter().text(
+                                Pos2::new(rect.right() - 8.0, rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                dur,
+                                ui::regular(11.5),
+                                p.text_dim,
+                            );
+                        }
                         if resp.clicked() {
                             self.queue_idx = i;
                             self.play_current();
@@ -3278,14 +3364,21 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         if !detail.tracks.is_empty() {
-                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(104.0, 34.0), Sense::click());
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(112.0, 36.0), Sense::click());
                             let bg = if resp.hovered() { p.brand_hover } else { p.brand };
-                            ui.painter().rect_filled(rect, CornerRadius::same(17), bg);
+                            ui.painter().rect_filled(rect, CornerRadius::same(18), bg);
+                            ui::paint_icon(
+                                ui.painter(),
+                                Icon::Play,
+                                Pos2::new(rect.left() + 22.0, rect.center().y),
+                                14.0,
+                                Color32::WHITE,
+                            );
                             ui.painter().text(
-                                rect.center(),
-                                Align2::CENTER_CENTER,
+                                Pos2::new(rect.left() + 34.0, rect.center().y),
+                                Align2::LEFT_CENTER,
                                 "Play all",
-                                ui::bold(12.5),
+                                ui::bold(13.0),
                                 Color32::WHITE,
                             );
                             if resp.clicked() {

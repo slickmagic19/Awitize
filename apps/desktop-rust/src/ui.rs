@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, StrokeKind, TextureHandle,
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, TextureHandle,
     FontFamily, RichText, TextureOptions, Ui, Vec2,
 };
 
@@ -22,6 +22,30 @@ pub fn regular(size: f32) -> FontId {
 pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
 }
+
+/// Circular icon hit target centred on an explicit point, so a row of buttons
+/// shares one optical baseline regardless of each glyph's own size.
+pub fn transport_button(
+    ui: &mut Ui,
+    palette: &Palette,
+    cx: f32,
+    cy: f32,
+    box_size: f32,
+    kind: Icon,
+    size: f32,
+    tint: Color32,
+    salt: &str,
+) -> bool {
+    let rect = Rect::from_center_size(Pos2::new(cx, cy), Vec2::splat(box_size));
+    let resp = ui.interact(rect, ui.id().with(salt), Sense::click());
+    if resp.hovered() {
+        ui.painter().circle_filled(rect.center(), box_size * 0.5 - 2.0, palette.bg_hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    paint_icon(ui.painter(), kind, rect.center(), size, tint);
+    resp.clicked()
+}
+
 
 // ---------------------------------------------------------------- artwork
 
@@ -135,14 +159,29 @@ pub struct Artwork<'a> {
 pub fn art_square(ui: &mut Ui, art: &mut Art, palette: &Palette, jobs: &Jobs, spec: Artwork) {
     let Artwork { url, label, size, rounding } = spec;
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let tex = art.texture(ui.ctx(), jobs, url);
+    // Lazy: nothing is fetched or decoded for a cover that is scrolled out of
+    // view or clipped by a panel, so a long shelf only loads what you see.
+    let visible = ui.is_rect_visible(rect) && rect.width() > 1.0;
+    let tex = if visible { art.texture(ui.ctx(), jobs, url) } else { None };
     match tex {
         Some(tex) => {
             egui::Image::new(&tex).corner_radius(CornerRadius::same(rounding)).paint_at(ui, rect);
         }
         None => {
             ui.painter().rect_filled(rect, CornerRadius::same(rounding), palette.art_bg);
-            if let Some(c) = label.chars().next() {
+            if visible && url.is_some() {
+                // pending: a soft sweep stands in for the missing cover
+                let t = ui.input(|i| i.time) as f32;
+                let phase = (t * 0.9).fract();
+                let sweep = rect.left() + rect.width() * (phase * 1.6 - 0.3);
+                let band = Rect::from_min_max(
+                    Pos2::new(sweep - rect.width() * 0.18, rect.top()),
+                    Pos2::new(sweep + rect.width() * 0.18, rect.bottom()),
+                );
+                let clip = ui.painter().with_clip_rect(rect);
+                clip.rect_filled(band, CornerRadius::same(rounding), palette.bg_hover.linear_multiply(0.55));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(90));
+            } else if let Some(c) = label.chars().next() {
                 ui.painter().text(
                     rect.center(),
                     Align2::CENTER_CENTER,
@@ -186,247 +225,278 @@ pub enum Icon {
     Minimize,
 }
 
-pub fn icon(ui: &mut Ui, kind: Icon, size: f32, color: Color32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let p = ui.painter();
-    let c = rect.center();
-    let r = size * 0.5;
-    let stroke = Stroke::new((size * 0.09).max(1.4), color);
-    let fill = color;
+/// Icons are drawn on the same 24-unit grid lucide uses (the set the Electron
+/// build shipped), centred on the box and scaled to whatever size the caller
+/// asks for. Every glyph therefore has identical optical weight and margins,
+/// which hand-tuned per-icon offsets never managed.
+pub fn paint_icon(painter: &egui::Painter, kind: Icon, centre: Pos2, size: f32, color: Color32) {
+    let scale = size / 24.0;
+    let stroke = Stroke::new((size * 2.0 / 24.0).clamp(1.15, 2.6), color);
+    let at = |x: f32, y: f32| Pos2::new(centre.x + (x - 12.0) * scale, centre.y + (y - 12.0) * scale);
+    let mut pen = Pen { painter, at: &at, color, stroke, pts: Vec::new(), scale };
+
     match kind {
         Icon::Play => {
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x - r * 0.42, c.y - r * 0.62),
-                    Pos2::new(c.x - r * 0.42, c.y + r * 0.62),
-                    Pos2::new(c.x + r * 0.62, c.y),
-                ],
-                fill,
-                Stroke::NONE,
-            ));
+            pen.poly_fill(&[(7.0, 4.5), (19.5, 12.0), (7.0, 19.5)]);
         }
         Icon::Pause => {
-            let w = r * 0.26;
-            p.rect_filled(Rect::from_center_size(Pos2::new(c.x - r * 0.3, c.y), Vec2::new(w, r * 1.24)), 2, fill);
-            p.rect_filled(Rect::from_center_size(Pos2::new(c.x + r * 0.3, c.y), Vec2::new(w, r * 1.24)), 2, fill);
+            pen.round_bar(7.6, 4.5, 3.4, 15.0);
+            pen.round_bar(13.0, 4.5, 3.4, 15.0);
         }
-        Icon::Prev | Icon::Next => {
-            let dir = if kind == Icon::Next { 1.0 } else { -1.0 };
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x - dir * r * 0.55, c.y - r * 0.6),
-                    Pos2::new(c.x - dir * r * 0.55, c.y + r * 0.6),
-                    Pos2::new(c.x + dir * r * 0.6, c.y),
-                ],
-                fill,
-                Stroke::NONE,
-            ));
-            p.rect_filled(
-                Rect::from_center_size(Pos2::new(c.x + dir * r * 0.68, c.y), Vec2::new(r * 0.16, r * 1.1)),
-                1,
-                fill,
-            );
+        Icon::Prev => {
+            pen.poly_fill(&[(18.0, 5.0), (18.0, 19.0), (8.5, 12.0)]);
+            pen.round_bar(4.6, 5.0, 2.4, 14.0);
         }
-        Icon::Heart | Icon::HeartFilled => {
-            let filled = kind == Icon::HeartFilled;
-            let mut pts: Vec<Pos2> = Vec::new();
-            let steps = 48;
-            for i in 0..steps {
-                let t = i as f32 / steps as f32 * std::f32::consts::TAU;
-                let x = 16.0 * t.sin().powi(3);
-                let y = -(13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos());
-                pts.push(Pos2::new(c.x + x / 20.0 * r, c.y + y / 20.0 * r));
-            }
-            if filled {
-                p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
-            } else {
-                p.add(egui::Shape::closed_line(pts, stroke));
-            }
+        Icon::Next => {
+            pen.poly_fill(&[(6.0, 5.0), (15.5, 12.0), (6.0, 19.0)]);
+            pen.round_bar(17.0, 5.0, 2.4, 14.0);
         }
+        Icon::Heart | Icon::HeartFilled => pen.heart(kind == Icon::HeartFilled),
         Icon::Download => {
-            p.line_segment([Pos2::new(c.x, c.y - r * 0.6), Pos2::new(c.x, c.y + r * 0.2)], stroke);
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x - r * 0.34, c.y + r * 0.06),
-                    Pos2::new(c.x + r * 0.34, c.y + r * 0.06),
-                    Pos2::new(c.x, c.y + r * 0.5),
-                ],
-                color,
-                Stroke::NONE,
-            ));
-            p.line_segment(
-                [Pos2::new(c.x - r * 0.5, c.y + r * 0.7), Pos2::new(c.x + r * 0.5, c.y + r * 0.7)],
-                stroke,
-            );
+            pen.mv(12.0, 3.5);
+            pen.ln(12.0, 15.0);
+            pen.stroke();
+            pen.mv(7.0, 10.0);
+            pen.ln(12.0, 15.0);
+            pen.ln(17.0, 10.0);
+            pen.stroke();
+            pen.mv(4.0, 19.5);
+            pen.ln(20.0, 19.5);
+            pen.stroke();
         }
         Icon::Dots => {
-            for dx in [-0.42f32, 0.0, 0.42] {
-                p.circle_filled(Pos2::new(c.x + dx * r, c.y), size * 0.075, color);
+            for x in [5.0, 12.0, 19.0] {
+                pen.dot(x, 12.0, 1.7);
             }
         }
         Icon::Search => {
-            p.circle_stroke(Pos2::new(c.x - r * 0.12, c.y - r * 0.12), r * 0.52, stroke);
-            p.line_segment(
-                [Pos2::new(c.x + r * 0.28, c.y + r * 0.28), Pos2::new(c.x + r * 0.62, c.y + r * 0.62)],
-                stroke,
-            );
+            pen.circle(10.8, 10.8, 6.6);
+            pen.mv(15.6, 15.6);
+            pen.ln(20.0, 20.0);
+            pen.stroke();
         }
         Icon::Shuffle => {
-            p.line_segment([Pos2::new(c.x - r * 0.6, c.y - r * 0.4), Pos2::new(c.x + r * 0.1, c.y + r * 0.4)], stroke);
-            p.line_segment([Pos2::new(c.x - r * 0.6, c.y + r * 0.4), Pos2::new(c.x + r * 0.1, c.y - r * 0.4)], stroke);
-            p.line_segment([Pos2::new(c.x + r * 0.1, c.y - r * 0.4), Pos2::new(c.x + r * 0.55, c.y - r * 0.4)], stroke);
-            p.line_segment([Pos2::new(c.x + r * 0.1, c.y + r * 0.4), Pos2::new(c.x + r * 0.55, c.y + r * 0.4)], stroke);
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x + r * 0.5, c.y - r * 0.56),
-                    Pos2::new(c.x + r * 0.5, c.y - r * 0.24),
-                    Pos2::new(c.x + r * 0.76, c.y - r * 0.4),
-                ],
-                color,
-                Stroke::NONE,
-            ));
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x + r * 0.5, c.y + r * 0.24),
-                    Pos2::new(c.x + r * 0.5, c.y + r * 0.56),
-                    Pos2::new(c.x + r * 0.76, c.y + r * 0.4),
-                ],
-                color,
-                Stroke::NONE,
-            ));
+            pen.mv(3.0, 7.0);
+            pen.ln(5.5, 7.0);
+            pen.cb((7.6, 7.0), (9.0, 8.6), (10.6, 10.6));
+            pen.cb((12.2, 12.6), (14.0, 17.0), (16.5, 17.0));
+            pen.ln(20.0, 17.0);
+            pen.stroke();
+            pen.mv(3.0, 17.0);
+            pen.ln(5.5, 17.0);
+            pen.cb((7.6, 17.0), (9.0, 15.4), (10.6, 13.4));
+            pen.stroke();
+            pen.mv(17.0, 3.0);
+            pen.ln(20.5, 6.5);
+            pen.ln(17.0, 10.0);
+            pen.stroke();
+            pen.mv(17.0, 13.5);
+            pen.ln(20.5, 17.0);
+            pen.ln(17.0, 20.5);
+            pen.stroke();
         }
         Icon::Repeat => {
-            let rr = egui::Rect::from_center_size(c, Vec2::new(r * 1.25, r * 1.0));
-            p.rect_stroke(rr, 4, stroke, StrokeKind::Middle);
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(rr.right() - r * 0.1, rr.top() - r * 0.22),
-                    Pos2::new(rr.right() - r * 0.1, rr.top() + r * 0.22),
-                    Pos2::new(rr.right() - r * 0.42, rr.top()),
-                ],
-                color,
-                Stroke::NONE,
-            ));
+            pen.mv(17.0, 2.5);
+            pen.ln(20.5, 6.0);
+            pen.ln(17.0, 9.5);
+            pen.stroke();
+            pen.mv(3.5, 11.0);
+            pen.ln(3.5, 9.5);
+            pen.cb((3.5, 7.6), (5.0, 6.0), (7.0, 6.0));
+            pen.ln(20.5, 6.0);
+            pen.stroke();
+            pen.mv(7.0, 21.5);
+            pen.ln(3.5, 18.0);
+            pen.ln(7.0, 14.5);
+            pen.stroke();
+            pen.mv(20.5, 13.0);
+            pen.ln(20.5, 14.5);
+            pen.cb((20.5, 16.4), (19.0, 18.0), (17.0, 18.0));
+            pen.ln(3.5, 18.0);
+            pen.stroke();
         }
         Icon::Volume | Icon::VolumeMute => {
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x - r * 0.55, c.y - r * 0.22),
-                    Pos2::new(c.x - r * 0.25, c.y - r * 0.22),
-                    Pos2::new(c.x + r * 0.05, c.y - r * 0.5),
-                    Pos2::new(c.x + r * 0.05, c.y + r * 0.5),
-                    Pos2::new(c.x - r * 0.25, c.y + r * 0.22),
-                    Pos2::new(c.x - r * 0.55, c.y + r * 0.22),
-                ],
-                color,
-                Stroke::NONE,
-            ));
+            pen.poly_fill(&[(3.0, 9.2), (6.6, 9.2), (11.0, 5.0), (11.0, 19.0), (6.6, 14.8), (3.0, 14.8)]);
             if kind == Icon::VolumeMute {
-                p.line_segment(
-                    [Pos2::new(c.x + r * 0.25, c.y - r * 0.25), Pos2::new(c.x + r * 0.7, c.y + r * 0.25)],
-                    stroke,
-                );
-                p.line_segment(
-                    [Pos2::new(c.x + r * 0.7, c.y - r * 0.25), Pos2::new(c.x + r * 0.25, c.y + r * 0.25)],
-                    stroke,
-                );
+                pen.mv(16.0, 9.5);
+                pen.ln(21.0, 14.5);
+                pen.stroke();
+                pen.mv(21.0, 9.5);
+                pen.ln(16.0, 14.5);
+                pen.stroke();
             } else {
-                p.circle_stroke(Pos2::new(c.x, c.y), r * 0.62, stroke);
+                pen.mv(14.6, 9.0);
+                pen.cb((16.4, 10.2), (16.4, 13.8), (14.6, 15.0));
+                pen.stroke();
+                pen.mv(17.6, 6.2);
+                pen.cb((20.9, 8.6), (20.9, 15.4), (17.6, 17.8));
+                pen.stroke();
             }
         }
         Icon::Lyrics => {
-            p.line_segment([Pos2::new(c.x - r * 0.55, c.y - r * 0.35), Pos2::new(c.x + r * 0.2, c.y - r * 0.35)], stroke);
-            p.line_segment([Pos2::new(c.x - r * 0.55, c.y), Pos2::new(c.x + r * 0.5, c.y)], stroke);
-            p.line_segment([Pos2::new(c.x - r * 0.55, c.y + r * 0.35), Pos2::new(c.x + r * 0.05, c.y + r * 0.35)], stroke);
+            for (x, top, bottom) in [(3.0, 10.0, 14.0), (7.5, 6.0, 18.0), (12.0, 3.0, 21.0), (16.5, 8.0, 16.0), (21.0, 10.5, 13.5)] {
+                pen.round_bar(x - 1.1, top, 2.2, bottom - top);
+            }
         }
         Icon::Queue => {
-            for i in 0..3 {
-                let y = c.y - r * 0.4 + i as f32 * r * 0.4;
-                p.line_segment([Pos2::new(c.x - r * 0.55, y), Pos2::new(c.x + r * 0.35, y)], stroke);
-            }
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x + r * 0.28, c.y - r * 0.08),
-                    Pos2::new(c.x + r * 0.28, c.y + r * 0.4),
-                    Pos2::new(c.x + r * 0.66, c.y + r * 0.16),
-                ],
-                color,
-                Stroke::NONE,
-            ));
+            pen.mv(3.5, 6.5);
+            pen.ln(15.0, 6.5);
+            pen.stroke();
+            pen.mv(3.5, 12.0);
+            pen.ln(12.0, 12.0);
+            pen.stroke();
+            pen.mv(3.5, 17.5);
+            pen.ln(12.0, 17.5);
+            pen.stroke();
+            pen.circle_filled(15.6, 17.6, 2.1);
+            pen.mv(17.7, 17.6);
+            pen.ln(17.7, 8.0);
+            pen.ln(21.0, 10.4);
+            pen.stroke();
         }
         Icon::Back => {
-            p.line_segment([Pos2::new(c.x + r * 0.3, c.y - r * 0.45), Pos2::new(c.x - r * 0.3, c.y)], stroke);
-            p.line_segment([Pos2::new(c.x - r * 0.3, c.y), Pos2::new(c.x + r * 0.3, c.y + r * 0.45)], stroke);
-        }
-        Icon::Close => {
-            p.line_segment([Pos2::new(c.x - r * 0.32, c.y - r * 0.32), Pos2::new(c.x + r * 0.32, c.y + r * 0.32)], stroke);
-            p.line_segment([Pos2::new(c.x + r * 0.32, c.y - r * 0.32), Pos2::new(c.x - r * 0.32, c.y + r * 0.32)], stroke);
-        }
-        Icon::Phone => {
-            let body = Rect::from_center_size(c, Vec2::new(r * 0.86, r * 1.4));
-            p.rect_stroke(body, CornerRadius::same(3), stroke, egui::StrokeKind::Middle);
-            p.line_segment(
-                [Pos2::new(c.x - r * 0.14, body.bottom() - r * 0.16), Pos2::new(c.x + r * 0.14, body.bottom() - r * 0.16)],
-                stroke,
-            );
+            pen.mv(15.0, 4.5);
+            pen.ln(7.5, 12.0);
+            pen.ln(15.0, 19.5);
+            pen.stroke();
         }
         Icon::ChevronRight => {
-            p.line_segment([Pos2::new(c.x - r * 0.3, c.y - r * 0.45), Pos2::new(c.x + r * 0.3, c.y)], stroke);
-            p.line_segment([Pos2::new(c.x + r * 0.3, c.y), Pos2::new(c.x - r * 0.3, c.y + r * 0.45)], stroke);
+            pen.mv(9.0, 4.5);
+            pen.ln(16.5, 12.0);
+            pen.ln(9.0, 19.5);
+            pen.stroke();
+        }
+        Icon::Close => {
+            pen.mv(5.0, 5.0);
+            pen.ln(19.0, 19.0);
+            pen.stroke();
+            pen.mv(19.0, 5.0);
+            pen.ln(5.0, 19.0);
+            pen.stroke();
+        }
+        Icon::Phone => {
+            pen.round_rect_outline(6.0, 2.0, 12.0, 20.0, 3.0);
+            pen.mv(10.5, 18.2);
+            pen.ln(13.5, 18.2);
+            pen.stroke();
         }
         Icon::Home => {
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x - r * 0.6, c.y),
-                    Pos2::new(c.x, c.y - r * 0.55),
-                    Pos2::new(c.x + r * 0.6, c.y),
-                    Pos2::new(c.x + r * 0.6, c.y + r * 0.55),
-                    Pos2::new(c.x - r * 0.6, c.y + r * 0.55),
-                ],
-                Color32::TRANSPARENT,
-                stroke,
-            ));
+            pen.mv(3.0, 10.2);
+            pen.cb((3.0, 9.6), (3.3, 9.0), (3.8, 8.6));
+            pen.ln(10.4, 2.9);
+            pen.cb((11.3, 2.2), (12.7, 2.2), (13.6, 2.9));
+            pen.ln(20.2, 8.6);
+            pen.cb((20.7, 9.0), (21.0, 9.6), (21.0, 10.2));
+            pen.ln(21.0, 19.0);
+            pen.cb((21.0, 20.1), (20.1, 21.0), (19.0, 21.0));
+            pen.ln(5.0, 21.0);
+            pen.cb((3.9, 21.0), (3.0, 20.1), (3.0, 19.0));
+            pen.ln(3.0, 10.2);
+            pen.stroke();
+            pen.mv(9.0, 21.0);
+            pen.ln(9.0, 14.0);
+            pen.cb((9.0, 13.4), (9.4, 13.0), (10.0, 13.0));
+            pen.ln(14.0, 13.0);
+            pen.cb((14.6, 13.0), (15.0, 13.4), (15.0, 14.0));
+            pen.ln(15.0, 21.0);
+            pen.stroke();
         }
         Icon::Compass => {
-            p.circle_stroke(c, r * 0.62, stroke);
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x - r * 0.2, c.y - r * 0.2),
-                    Pos2::new(c.x + r * 0.34, c.y),
-                    Pos2::new(c.x - r * 0.2, c.y + r * 0.2),
-                ],
-                color,
-                Stroke::NONE,
-            ));
+            pen.circle(12.0, 12.0, 9.0);
+            pen.poly_fill(&[(16.2, 7.8), (13.9, 13.9), (10.1, 16.0), (7.8, 10.1), (13.9, 7.8)]);
         }
         Icon::Library => {
-            p.line_segment([Pos2::new(c.x - r * 0.55, c.y - r * 0.55), Pos2::new(c.x - r * 0.55, c.y + r * 0.55)], stroke);
-            p.line_segment([Pos2::new(c.x - r * 0.2, c.y - r * 0.55), Pos2::new(c.x - r * 0.2, c.y + r * 0.55)], stroke);
-            p.line_segment([Pos2::new(c.x + r * 0.15, c.y - r * 0.4), Pos2::new(c.x + r * 0.6, c.y - r * 0.55)], stroke);
-            p.line_segment([Pos2::new(c.x + r * 0.15, c.y + r * 0.4), Pos2::new(c.x + r * 0.6, c.y + r * 0.55)], stroke);
+            pen.mv(5.0, 3.5);
+            pen.ln(5.0, 20.5);
+            pen.stroke();
+            pen.mv(9.5, 3.5);
+            pen.ln(9.5, 20.5);
+            pen.stroke();
+            pen.mv(14.0, 4.6);
+            pen.ln(14.0, 20.0);
+            pen.stroke();
+            pen.mv(18.4, 5.8);
+            pen.ln(18.4, 20.0);
+            pen.stroke();
         }
         Icon::Trash => {
-            p.rect_stroke(Rect::from_center_size(c, Vec2::new(r * 0.9, r * 1.0)), 2, stroke, StrokeKind::Middle);
-            p.line_segment([Pos2::new(c.x - r * 0.6, c.y - r * 0.55), Pos2::new(c.x + r * 0.6, c.y - r * 0.55)], stroke);
-            p.line_segment([Pos2::new(c.x, c.y - r * 0.55), Pos2::new(c.x, c.y + r * 0.55)], stroke);
+            pen.mv(4.0, 6.5);
+            pen.ln(20.0, 6.5);
+            pen.stroke();
+            pen.mv(9.0, 6.5);
+            pen.ln(9.0, 3.6);
+            pen.ln(15.0, 3.6);
+            pen.ln(15.0, 6.5);
+            pen.stroke();
+            pen.mv(6.5, 6.5);
+            pen.ln(6.5, 19.6);
+            pen.cb((6.5, 20.4), (7.1, 21.0), (7.9, 21.0));
+            pen.ln(16.1, 21.0);
+            pen.cb((16.9, 21.0), (17.5, 20.4), (17.5, 19.6));
+            pen.ln(17.5, 6.5);
+            pen.stroke();
+            pen.mv(10.5, 10.5);
+            pen.ln(10.5, 17.0);
+            pen.stroke();
+            pen.mv(13.5, 10.5);
+            pen.ln(13.5, 17.0);
+            pen.stroke();
         }
         Icon::Plus => {
-            p.line_segment([Pos2::new(c.x - r * 0.5, c.y), Pos2::new(c.x + r * 0.5, c.y)], stroke);
-            p.line_segment([Pos2::new(c.x, c.y - r * 0.5), Pos2::new(c.x, c.y + r * 0.5)], stroke);
+            pen.mv(12.0, 5.0);
+            pen.ln(12.0, 19.0);
+            pen.stroke();
+            pen.mv(5.0, 12.0);
+            pen.ln(19.0, 12.0);
+            pen.stroke();
         }
         Icon::Minimize => {
-            p.line_segment([Pos2::new(c.x - r * 0.5, c.y), Pos2::new(c.x + r * 0.5, c.y)], stroke);
+            pen.mv(5.0, 12.0);
+            pen.ln(19.0, 12.0);
+            pen.stroke();
         }
     }
+}
+
+pub fn icon(ui: &mut Ui, kind: Icon, size: f32, color: Color32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    paint_icon(ui.painter(), kind, rect.center(), size, color);
     resp
 }
 
-pub fn icon_button(ui: &mut Ui, palette: &Palette, kind: Icon, size: f32, tint: Color32) -> Response {
-    let resp = icon(ui, kind, size, tint);
-    if resp.hovered() {
+/// Square hit target with the glyph painted dead centre (32 px box for the
+/// 18 px glyphs in the player bar, matching the Electron `.aw-icon-btn`).
+pub fn icon_button(ui: &mut Ui, palette: &Palette, kind: Icon, size: f32, color: Color32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat((size + 14.0).max(28.0)), Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.painter().circle_filled(rect.center(), rect.width() * 0.5 - 2.0, palette.bg_hover);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let _ = palette;
+    paint_icon(ui.painter(), kind, rect.center(), size, color);
+    resp
+}
+
+pub fn chrome_button(ui: &mut Ui, palette: &Palette, kind: Icon, enabled: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+    let hovered = resp.hovered() && enabled;
+    let fill = if hovered { palette.bg_hover } else { palette.bg_raise };
+    ui.painter().circle_filled(rect.center(), 17.0, fill);
+    if hovered {
+        ui.painter()
+            .circle_stroke(rect.center(), 17.0, Stroke::new(1.0_f32, palette.border));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let tint = if enabled {
+        if hovered {
+            palette.text
+        } else {
+            palette.text_dim
+        }
+    } else {
+        palette.border
+    };
+    paint_icon(ui.painter(), kind, rect.center(), 17.0, tint);
     resp
 }
 
@@ -453,24 +523,121 @@ pub fn mini_button(ui: &mut Ui, palette: &Palette, label: &str, primary: bool) -
     resp
 }
 
-pub fn chrome_button(ui: &mut Ui, palette: &Palette, kind: Icon, enabled: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
-    let hovered = resp.hovered() && enabled;
-    let fill = if hovered { palette.bg_hover } else { palette.bg_raise };
-    ui.painter().circle_filled(rect.center(), 17.0, fill);
-    if hovered {
-        ui.painter()
-            .circle_stroke(rect.center(), 17.0, Stroke::new(1.0_f32, palette.border));
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+struct Pen<'a> {
+    painter: &'a egui::Painter,
+    at: &'a dyn Fn(f32, f32) -> Pos2,
+    color: Color32,
+    stroke: Stroke,
+    pts: Vec<Pos2>,
+    scale: f32,
+}
+
+impl<'a> Pen<'a> {
+    fn mv(&mut self, x: f32, y: f32) {
+        self.stroke_now();
+        self.pts.push((self.at)(x, y));
     }
-    let tint = if enabled { if hovered { palette.text } else { palette.text_dim } } else { palette.border };
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-    icon(&mut child, kind, 17.0, tint);
-    if !enabled {
-        resp.clone()
-    } else {
-        resp
+
+    fn ln(&mut self, x: f32, y: f32) {
+        self.pts.push((self.at)(x, y));
     }
+
+    /// Cubic bezier through two control points, tessellated to a polyline.
+    fn cb(&mut self, c1: (f32, f32), c2: (f32, f32), end: (f32, f32)) {
+        let Some(start) = self.pts.last().copied() else { return };
+        let p0 = start;
+        let p1 = (self.at)(c1.0, c1.1);
+        let p2 = (self.at)(c2.0, c2.1);
+        let p3 = (self.at)(end.0, end.1);
+        let steps = 12;
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let u = 1.0 - t;
+            let x = u * u * u * p0.x + 3.0 * u * u * t * p1.x + 3.0 * u * t * t * p2.x + t * t * t * p3.x;
+            let y = u * u * u * p0.y + 3.0 * u * u * t * p1.y + 3.0 * u * t * t * p2.y + t * t * t * p3.y;
+            self.pts.push(Pos2::new(x, y));
+        }
+    }
+
+    fn stroke_now(&mut self) {
+        if self.pts.len() > 1 {
+            self.painter.add(egui::Shape::line(std::mem::take(&mut self.pts), self.stroke));
+        }
+        self.pts.clear();
+    }
+
+    fn stroke(&mut self) {
+        self.stroke_now();
+    }
+
+    fn dot(&mut self, x: f32, y: f32, r: f32) {
+        self.stroke_now();
+        self.painter.circle_filled((self.at)(x, y), r * self.scale, self.color);
+    }
+
+    fn circle_filled(&mut self, x: f32, y: f32, r: f32) {
+        self.stroke_now();
+        self.painter.circle_filled((self.at)(x, y), r * self.scale, self.color);
+    }
+
+    fn circle(&mut self, x: f32, y: f32, r: f32) {
+        self.stroke_now();
+        self.painter.circle_stroke((self.at)(x, y), r * self.scale, self.stroke);
+    }
+
+    fn round_bar(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.stroke_now();
+        let min = (self.at)(x, y);
+        let rect = Rect::from_min_size(min, Vec2::new(w * self.scale, h * self.scale));
+        self.painter
+            .rect_filled(rect, CornerRadius::same((w.min(h) * 0.5 * self.scale) as u8), self.color);
+    }
+
+    fn round_rect_outline(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        self.stroke_now();
+        let min = (self.at)(x, y);
+        let rect = Rect::from_min_size(min, Vec2::new(w * self.scale, h * self.scale));
+        self.painter.rect_stroke(
+            rect,
+            CornerRadius::same((r * self.scale) as u8),
+            self.stroke,
+            egui::StrokeKind::Middle,
+        );
+    }
+
+    fn poly_fill(&mut self, pts: &[(f32, f32)]) {
+        self.stroke_now();
+        let path: Vec<Pos2> = pts.iter().map(|(x, y)| (self.at)(*x, *y)).collect();
+        self.painter
+            .add(egui::Shape::convex_polygon(path, self.color, Stroke::NONE));
+    }
+
+    fn heart(&mut self, filled: bool) {
+        if filled {
+            self.stroke_now();
+            let (l, r, t) = ((self.at)(8.2, 8.8), (self.at)(15.8, 8.8), (self.at)(12.0, 20.6));
+            let rad = 5.15 * self.scale;
+            self.painter.circle_filled(l, rad, self.color);
+            self.painter.circle_filled(r, rad, self.color);
+            self.painter.add(egui::Shape::convex_polygon(
+                vec![(self.at)(3.6, 10.6), (self.at)(20.4, 10.6), t],
+                self.color,
+                Stroke::NONE,
+            ));
+            return;
+        }
+        self.mv(12.0, 20.4);
+        // left lobe
+        self.cb((10.6, 19.2), (3.0, 14.2), (3.0, 8.9));
+        self.cb((3.0, 5.9), (5.4, 3.6), (8.3, 3.6));
+        self.cb((10.2, 3.6), (11.4, 4.6), (12.0, 5.6));
+        // right lobe
+        self.cb((12.6, 4.6), (13.8, 3.6), (15.7, 3.6));
+        self.cb((18.6, 3.6), (21.0, 5.9), (21.0, 8.9));
+        self.cb((21.0, 14.2), (13.4, 19.2), (12.0, 20.4));
+        self.stroke();
+    }
+
 }
 
 // ---------------------------------------------------------------- widgets
@@ -636,36 +803,40 @@ pub fn song_row(
         palette.text_dim,
     );
 
+    // Right edge: time always, replaced by the menu affordance on hover so the
+    // column never leaves a hole and the badge stays aligned with it.
     let dur = item.duration_label();
-    if !dur.is_empty() {
+    if !resp.hovered() && !dur.is_empty() {
         ui.painter().text(
-            Pos2::new(right_pad - 26.0, rect.center().y),
+            Pos2::new(right_pad, rect.center().y),
             Align2::RIGHT_CENTER,
             dur,
             regular(12.5),
             palette.text_dim,
         );
     }
+    let badge_at = Pos2::new(right_pad - 46.0, rect.center().y);
     if state.saved.is_some() {
-        let r = Rect::from_center_size(Pos2::new(right_pad - 62.0, rect.center().y), Vec2::splat(24.0));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
-        icon(&mut child, Icon::Download, 15.0, palette.brand);
-    }
-    if state.liked && !resp.hovered() {
-        let r = Rect::from_center_size(Pos2::new(right_pad - 62.0, rect.center().y), Vec2::splat(24.0));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
-        icon(&mut child, Icon::HeartFilled, 15.0, palette.brand);
+        let r = Rect::from_center_size(badge_at, Vec2::splat(20.0));
+        paint_icon(ui.painter(), Icon::Download, r.center(), 15.0, palette.brand);
+    } else if state.liked && !resp.hovered() {
+        let r = Rect::from_center_size(badge_at, Vec2::splat(20.0));
+        paint_icon(ui.painter(), Icon::HeartFilled, r.center(), 15.0, palette.brand);
     }
     if resp.hovered() {
-        let r = Rect::from_center_size(Pos2::new(rect.right() - 26.0, rect.center().y), Vec2::splat(28.0));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
-        if icon_button(&mut child, palette, Icon::Dots, 18.0, palette.text_dim).clicked() {
+        let r = Rect::from_center_size(Pos2::new(right_pad - 6.0, rect.center().y), Vec2::splat(30.0));
+        let hit = ui.interact(r, ui.id().with(("row-menu", rect.top() as i32)), Sense::click());
+        if hit.hovered() {
+            ui.painter().circle_filled(r.center(), 15.0, palette.bg_hover);
+        }
+        paint_icon(ui.painter(), Icon::Dots, r.center(), 18.0, palette.text_dim);
+        if hit.clicked() {
             action.menu = true;
         }
         let pr = Rect::from_center_size(art_rect.center(), Vec2::splat(art_size));
-        ui.painter().rect_filled(pr, CornerRadius::same(5), Color32::from_black_alpha(140));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pr.shrink(9.0)));
-        if icon(&mut child, Icon::Play, art_size - 18.0, Color32::WHITE).clicked() {
+        ui.painter().rect_filled(pr, CornerRadius::same(5), Color32::from_black_alpha(120));
+        paint_icon(ui.painter(), Icon::Play, pr.center(), 20.0, Color32::WHITE);
+        if ui.interact(pr, ui.id().with(("row-play", rect.top() as i32)), Sense::click()).clicked() {
             action.play = true;
         }
     }
@@ -704,7 +875,7 @@ pub fn card(
         );
     }
     ui.painter().text(
-        Pos2::new(rect.left() + pad, art_rect.bottom() + 22.0),
+        Pos2::new(rect.left() + pad, art_rect.bottom() + 21.0),
         Align2::LEFT_CENTER,
         truncate(item.title(), ((width - pad * 2.0) / 7.4) as usize),
         bold(14.0),
@@ -726,7 +897,7 @@ pub fn card(
             }
         });
     ui.painter().text(
-        Pos2::new(rect.left() + pad, art_rect.bottom() + 43.0),
+        Pos2::new(rect.left() + pad, art_rect.bottom() + 40.0),
         Align2::LEFT_CENTER,
         truncate(&sub, ((width - pad * 2.0) / 6.8) as usize),
         regular(13.0),
@@ -735,12 +906,11 @@ pub fn card(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         let fab = Rect::from_center_size(
-            Pos2::new(art_rect.right() - 20.0, art_rect.bottom() - 20.0),
-            Vec2::splat(40.0),
+            Pos2::new(art_rect.right() - 28.0, art_rect.bottom() - 30.0),
+            Vec2::splat(44.0),
         );
-        ui.painter().circle_filled(fab.center(), 20.0, palette.brand);
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(fab));
-        icon(&mut child, Icon::Play, 18.0, Color32::WHITE);
+        ui.painter().circle_filled(fab.center(), 22.0, palette.brand);
+        paint_icon(ui.painter(), Icon::Play, fab.center(), 20.0, Color32::WHITE);
     }
     resp.clicked()
 }
