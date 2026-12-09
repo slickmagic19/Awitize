@@ -190,27 +190,21 @@ pub fn art_square(ui: &mut Ui, art: &mut Art, palette: &Palette, jobs: &Jobs, sp
             }
         }
         None => {
-            ui.painter().rect_filled(rect, CornerRadius::same(rounding), palette.art_bg);
             if visible && url.is_some() {
-                // pending: a soft sweep stands in for the missing cover
-                let t = ui.input(|i| i.time) as f32;
-                let phase = (t * 0.9).fract();
-                let sweep = rect.left() + rect.width() * (phase * 1.6 - 0.3);
-                let band = Rect::from_min_max(
-                    Pos2::new(sweep - rect.width() * 0.18, rect.top()),
-                    Pos2::new(sweep + rect.width() * 0.18, rect.bottom()),
-                );
-                let clip = ui.painter().with_clip_rect(rect);
-                clip.rect_filled(band, CornerRadius::same(rounding), palette.bg_hover.linear_multiply(0.55));
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(90));
-            } else if let Some(c) = label.chars().next() {
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    c.to_uppercase().to_string(),
-                    FontId::proportional(size * 0.42),
-                    palette.brand_hover.linear_multiply(0.8),
-                );
+                // pending: the same sweep the skeletons use, so a cover that is
+                // still downloading reads as part of the page instead of a hole
+                shimmer(ui.painter(), rect, palette, rounding);
+            } else {
+                ui.painter().rect_filled(rect, CornerRadius::same(rounding), palette.art_bg);
+                if let Some(c) = label.chars().next() {
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        c.to_uppercase().to_string(),
+                        FontId::proportional(size * 0.42),
+                        palette.brand_hover.linear_multiply(0.8),
+                    );
+                }
             }
         }
     }
@@ -220,7 +214,7 @@ pub fn art_square(ui: &mut Ui, art: &mut Art, palette: &Palette, jobs: &Jobs, sp
 
 /// Every glyph is the lucide drawing the Electron build used, so the Rust
 /// window and the reference share one icon set rather than an imitation of it.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[allow(dead_code)]
 pub enum Icon {
     ChevronRight,
@@ -339,6 +333,26 @@ pub fn icon_button(ui: &mut Ui, palette: &Palette, kind: Icon, size: f32, color:
     resp
 }
 
+/// A 32 px icon hit target on an explicit rect, so a control placed inside a
+/// measured row is centred on that row rather than on a child layout's origin.
+pub fn ghost_icon_button(
+    ui: &mut Ui,
+    palette: &Palette,
+    kind: Icon,
+    rect: Rect,
+    size: f32,
+    color: Color32,
+) -> Response {
+    let rect = Rect::from_center_size(rect.center(), Vec2::splat(28.0));
+    let resp = ui.interact(rect, ui.id().with(("ghost", icon_name(kind), rect.center().x as i32, rect.center().y as i32)), Sense::click());
+    let t = crate::motion::follow(ui.ctx(), resp.id, resp.hovered(), crate::motion::FAST);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    paint_icon(ui.painter(), kind, rect.center(), size, color.lerp_to_gamma(palette.text, t));
+    resp
+}
+
 pub fn chrome_button(ui: &mut Ui, palette: &Palette, kind: Icon, enabled: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
     let hovered = resp.hovered() && enabled;
@@ -400,13 +414,99 @@ pub fn transport_button(ui: &mut Ui, palette: &Palette, spec: TransportButton<'_
     let TransportButton { centre, box_size, kind, size, tint, salt } = spec;
     let rect = Rect::from_center_size(centre, Vec2::splat(box_size));
     let resp = ui.interact(rect, ui.id().with(salt), Sense::click());
-    let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+    let t = crate::motion::follow(ui.ctx(), resp.id, resp.hovered(), crate::motion::FAST);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let colour = tint.lerp_to_gamma(palette.text, t);
     paint_icon(ui.painter(), kind, rect.center(), size, colour);
     resp.clicked()
+}
+
+// ---------------------------------------------------------------- transport
+
+/// What a track's control is showing. The player bar, every song row, every
+/// card and the queue all derive their glyph from this one value, so a paused
+/// track can never look like it is still playing in one place and not another.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Playback {
+    Idle,
+    Resolving,
+    Playing,
+    Paused,
+}
+
+impl Playback {
+    /// `loaded` — this item is the one in the player; `paused` — the sink is
+    /// paused; `resolving` — the stream is still being fetched.
+    pub fn of(loaded: bool, paused: bool, resolving: bool) -> Self {
+        if resolving {
+            Playback::Resolving
+        } else if !loaded {
+            Playback::Idle
+        } else if paused {
+            Playback::Paused
+        } else {
+            Playback::Playing
+        }
+    }
+
+    /// The glyph a *control* shows: the action it would take.
+    pub fn control(self) -> Icon {
+        match self {
+            Playback::Idle | Playback::Paused => Icon::Play,
+            Playback::Playing => Icon::Pause,
+            Playback::Resolving => Icon::Loader,
+        }
+    }
+
+    pub fn is_live(self) -> bool {
+        matches!(self, Playback::Playing)
+    }
+}
+
+/// A tapering arc that turns while a stream resolves — the loading state of
+/// every transport control, drawn rather than spun by a widget so it matches
+/// the icon weight at any size.
+pub fn loading_arc(painter: &egui::Painter, centre: Pos2, radius: f32, color: Color32) {
+    use std::f32::consts::TAU;
+    let t = painter.ctx().input(|i| i.time) as f32;
+    let start = (t * 3.6) % TAU;
+    let span = 2.1_f32;
+    let segments = 22;
+    for i in 0..segments {
+        let f0 = i as f32 / segments as f32;
+        let f1 = (i + 1) as f32 / segments as f32;
+        let a0 = start + span * f0;
+        let a1 = start + span * f1 + 0.012;
+        let alpha = 0.10 + 0.90 * f0 * f0;
+        painter.add(egui::Shape::line(
+            vec![centre + Vec2::angled(a0) * radius, centre + Vec2::angled(a1) * radius],
+            Stroke::new((radius * 0.22).clamp(1.4, 2.4), color.gamma_multiply(alpha)),
+        ));
+    }
+    painter.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+}
+
+/// Paints the control glyph for a playback state at one optical centre.
+pub fn paint_control(
+    painter: &egui::Painter,
+    palette: &Palette,
+    centre: Pos2,
+    size: f32,
+    state: Playback,
+    quiet: Color32,
+) {
+    if state == Playback::Resolving {
+        loading_arc(painter, centre, size * 0.5, palette.brand);
+        return;
+    }
+    let tint = match state {
+        Playback::Playing => palette.text,
+        Playback::Paused => palette.brand,
+        _ => quiet,
+    };
+    paint_icon(painter, state.control(), centre, size, tint);
 }
 
 // ---------------------------------------------------------------- widgets
@@ -528,16 +628,20 @@ pub fn slider_track(
     thumb: bool,
 ) -> SliderOut {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height.max(18.0)), Sense::click_and_drag());
-    let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 4.0));
-    let f = frac.clamp(0.0, 1.0);
-    ui.painter().rect_filled(track, CornerRadius::same(2), palette.track);
-    let filled = Rect::from_min_size(track.min, Vec2::new(track.width() * f, track.height()));
-    ui.painter().rect_filled(filled, CornerRadius::same(2), palette.brand);
     let live = resp.hovered() || resp.dragged();
+    // The rail thickens and the knob grows on one eased ramp, so pointing at
+    // the timeline feels like touching a physical control.
+    let grow = crate::motion::follow(ui.ctx(), resp.id.with("grow"), live, crate::motion::FAST);
+    let h = 4.0 + 1.2 * grow;
+    let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), h));
+    let f = frac.clamp(0.0, 1.0);
+    ui.painter().rect_filled(track, CornerRadius::same(3), palette.track);
+    let filled = Rect::from_min_size(track.min, Vec2::new(track.width() * f, track.height()));
+    ui.painter().rect_filled(filled, CornerRadius::same(3), palette.brand);
     if thumb {
         let knob_x = track.left() + track.width() * f;
-        let r = if live { 6.0 } else { 4.0 };
-        let colour = if live { palette.text } else { palette.brand };
+        let r = 3.6 + 2.4 * grow;
+        let colour = palette.text.lerp_to_gamma(palette.brand, 1.0 - grow);
         ui.painter().circle_filled(Pos2::new(knob_x, track.center().y), r, colour);
     }
     if resp.hovered() || resp.dragged() {
@@ -559,6 +663,11 @@ pub struct RowAction {
     pub toggle: bool,
     pub menu: bool,
     pub like: bool,
+    /// The row's own "more" button, so its menu opens anchored to the button
+    /// instead of the next row's first pixel.
+    pub menu_rect: Rect,
+    /// The row's own bounds, for menus and hover geometry.
+    pub rect: Rect,
 }
 
 pub struct RowState {
@@ -573,6 +682,38 @@ pub struct RowState {
     pub index: Option<usize>,
 }
 
+impl RowState {
+    pub fn playback(&self) -> Playback {
+        Playback::of(self.playing, self.paused, self.resolving)
+    }
+}
+
+/// Right-hand cluster of a song row, laid out from measured pixels: duration,
+/// an offline badge, like, play/pause and more. Spacing is fixed, so the
+/// duration can never be painted underneath the download badge.
+pub struct RowActions {
+    pub like: Pos2,
+    pub play: Pos2,
+    pub more: Pos2,
+    pub duration_right: f32,
+}
+
+/// Where a row's cover sits. It depends only on whether the row has a number
+/// column — never on playback — so selecting a song cannot slide its artwork,
+/// its title or its subtitle sideways relative to the rows around it.
+pub fn row_art_rect(rect: Rect, has_index: bool) -> Rect {
+    let left = if has_index { rect.left() + 40.0 } else { rect.left() + 10.0 };
+    Rect::from_min_size(Pos2::new(left, rect.center().y - 22.0), Vec2::splat(44.0))
+}
+
+pub fn row_actions(rect: Rect) -> RowActions {
+    let cy = rect.center().y;
+    let more = Pos2::new(rect.right() - 24.0, cy);
+    let play = Pos2::new(more.x - 32.0, cy);
+    let like = Pos2::new(play.x - 32.0, cy);
+    RowActions { like, play, more, duration_right: like.x - 24.0 }
+}
+
 pub fn song_row(
     ui: &mut Ui,
     palette: &Palette,
@@ -581,12 +722,25 @@ pub fn song_row(
     item: &Item,
     state: &RowState,
 ) -> RowAction {
-    let mut action = RowAction { play: false, toggle: false, menu: false, like: false };
+    let mut action = RowAction {
+        play: false,
+        toggle: false,
+        menu: false,
+        like: false,
+        menu_rect: Rect::NOTHING,
+        rect: Rect::NOTHING,
+    };
     let height = 60.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+    action.rect = rect;
     // `.aw-row:hover, .aw-row.current { background: var(--aw-bg-raise) }`,
     // faded in over the reference's 0.15 s instead of snapping on.
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || state.playing, 0.15);
+    let lit = crate::motion::follow(
+        ui.ctx(),
+        resp.id.with("lit"),
+        resp.hovered() || state.playing,
+        crate::motion::FAST + 0.04,
+    );
     if lit > 0.01 {
         ui.painter().rect_filled(
             rect,
@@ -594,22 +748,26 @@ pub fn song_row(
             palette.bg_raise.gamma_multiply(lit),
         );
     }
-    let mut left = rect.left() + 10.0;
+    let play_state = state.playback();
+    let live_badge = play_state.is_live() || play_state == Playback::Paused;
+    // The number slot doubles as the "now playing" badge, the way the
+    // reference's list does, so the title never has to shift sideways.
     if let Some(idx) = state.index {
-        ui.painter().text(
-            Pos2::new(rect.left() + 24.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            format!("{}", idx + 1),
-            regular(14.0),
-            palette.text_dim,
-        );
-        left = rect.left() + 40.0;
+        let slot = Pos2::new(rect.left() + 24.0, rect.center().y);
+        if live_badge {
+            eq_bars(ui.painter(), slot, 13.0, palette.brand, play_state.is_live());
+        } else {
+            ui.painter().text(
+                slot,
+                Align2::RIGHT_CENTER,
+                format!("{}", idx + 1),
+                regular(14.0),
+                palette.text_dim,
+            );
+        }
     }
     let art_size = 44.0;
-    let art_rect = Rect::from_min_size(
-        Pos2::new(left, rect.center().y - art_size / 2.0),
-        Vec2::splat(art_size),
-    );
+    let art_rect = row_art_rect(rect, state.index.is_some());
     {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(art_rect));
         art_square(
@@ -620,62 +778,70 @@ pub fn song_row(
             Artwork { url: item.artwork.as_deref(), label: item.title(), size: art_size, rounding: 5 },
         );
     }
-    let text_left = art_rect.right() + 12.0;
-    let right_pad = rect.right() - 10.0;
-    let title_color = if state.playing { palette.brand } else { palette.text };
-    let mut title_x = text_left;
-    if state.playing {
-        eq_bars(
-            ui.painter(),
-            Pos2::new(text_left + 7.0, rect.center().y - 9.0),
-            13.0,
-            palette.brand,
-            true,
+    // Rows without a number column mark the live track on the cover itself:
+    // dimming the art and bouncing three bars over it. Nothing shifts sideways,
+    // so selecting a song never moves its artwork or title relative to the
+    // rows above and below.
+    if state.index.is_none() && live_badge {
+        let veil = crate::motion::follow(ui.ctx(), resp.id.with("veil"), true, crate::motion::FAST);
+        ui.painter().rect_filled(
+            art_rect,
+            CornerRadius::same(5),
+            Color32::from_black_alpha((110.0 * veil) as u8),
         );
-        title_x += 22.0;
+        eq_bars(ui.painter(), art_rect.center(), 14.0, Color32::WHITE, play_state.is_live());
     }
+    // Title and subtitle share one left edge at all times — the playing badge
+    // lives in the gutter, never as an inline shift of the title alone — and
+    // both stop before the action cluster, so a long title can never run under
+    // the heart, the play button or the menu.
+    let geometry = row_actions(rect);
+    let RowActions { like: like_center, play: play_center, more: more_center, duration_right } = geometry;
+    let dur = item.duration_label();
+    let reserve = if dur.is_empty() { 34.0 } else { 78.0 }
+        + if state.saved.is_some() { 22.0 } else { 0.0 };
+    let text_left = art_rect.right() + 12.0;
+    let text_right = (like_center.x - reserve).max(text_left + 40.0);
+    let title_color = if state.playing { palette.brand } else { palette.text };
     ui.painter().text(
-        Pos2::new(title_x, rect.center().y - 9.0),
+        Pos2::new(text_left, rect.center().y - 9.0),
         Align2::LEFT_CENTER,
-        truncate(item.title(), ((right_pad - title_x) / 7.4) as usize),
+        truncate(item.title(), ((text_right - text_left) / 7.4) as usize),
         bold(14.0),
         title_color,
     );
     ui.painter().text(
         Pos2::new(text_left, rect.center().y + 10.0),
         Align2::LEFT_CENTER,
-        truncate(&item.subtitle(), ((right_pad - text_left) / 6.6) as usize),
+        truncate(&item.subtitle(), ((text_right - text_left) / 6.6) as usize),
         regular(12.5),
         palette.text_dim,
     );
 
-    // Right cluster, as the reference's `.aw-row` has it: duration, like,
-    // play/pause (which becomes the bouncing equaliser while this track plays)
-    // and more — always present, brighter while the row is hovered.
-    let reveal = ui.ctx().animate_bool_with_time(resp.id.with("reveal"), resp.hovered(), 0.15);
+    // Right cluster: duration, offline badge, like, play/pause, more — always
+    // present, brighter while the row is hovered.
+    let reveal = crate::motion::follow(ui.ctx(), resp.id.with("reveal"), resp.hovered(), crate::motion::FAST);
     let idle = 0.55;
     let alpha = idle + (1.0 - idle) * reveal;
-    let right_pad = rect.right() - 10.0;
-    let more_center = Pos2::new(right_pad - 15.0, rect.center().y);
-    let play_center = Pos2::new(more_center.x - 30.0, rect.center().y);
-    let like_center = Pos2::new(play_center.x - 30.0, rect.center().y);
-    let dur = item.duration_label();
+    let dur_right = if state.saved.is_some() {
+        paint_icon(
+            ui.painter(),
+            Icon::Download,
+            Pos2::new(duration_right - 8.0, rect.center().y),
+            14.0,
+            palette.brand,
+        );
+        duration_right - 22.0
+    } else {
+        duration_right
+    };
     if !dur.is_empty() {
         ui.painter().text(
-            Pos2::new(like_center.x - 22.0, rect.center().y),
+            Pos2::new(dur_right, rect.center().y),
             Align2::RIGHT_CENTER,
             dur,
             regular(12.5),
             palette.text_dim.gamma_multiply(alpha),
-        );
-    }
-    if state.saved.is_some() {
-        paint_icon(
-            ui.painter(),
-            Icon::Download,
-            Pos2::new(like_center.x - 30.0, rect.center().y),
-            15.0,
-            palette.brand,
         );
     }
 
@@ -700,47 +866,20 @@ pub fn song_row(
     if play_hit.hovered() {
         ui.painter().circle_filled(play_center, 13.0, palette.bg_hover);
     }
-    if state.resolving {
-        ui.put(
-            Rect::from_center_size(play_center, Vec2::splat(15.0)),
-            egui::Spinner::new().size(14.0).color(palette.brand),
-        );
-    } else if state.playing {
-        // the equaliser doubles as the pause control, exactly like `.aw-eq`
-        eq_bars(
-            ui.painter(),
-            Pos2::new(play_center.x, play_center.y + 1.0),
-            13.0,
-            palette.brand,
-            !state.paused,
-        );
-        if state.paused {
-            ui.painter().text(
-                Pos2::new(play_center.x, play_center.y + 10.0),
-                Align2::CENTER_CENTER,
-                "❙❙",
-                regular(6.0),
-                palette.brand,
-            );
-        }
-    } else {
-        paint_icon(
-            ui.painter(),
-            Icon::Play,
-            play_center,
-            16.0,
-            palette.text_dim.gamma_multiply(alpha),
-        );
-    }
+    paint_control(
+        ui.painter(),
+        palette,
+        play_center,
+        15.0,
+        play_state,
+        palette.text_dim.gamma_multiply(alpha),
+    );
     if play_hit.clicked() {
         if state.playing {
             action.toggle = true;
         } else {
             action.play = true;
         }
-    }
-    if play_hit.hovered() && state.playing {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
     let more_rect = Rect::from_center_size(more_center, Vec2::splat(28.0));
@@ -755,6 +894,7 @@ pub fn song_row(
         17.0,
         palette.text_dim.gamma_multiply(alpha),
     );
+    action.menu_rect = more_rect;
     if more_hit.clicked() {
         action.menu = true;
     }
@@ -780,15 +920,25 @@ pub fn card(
     jobs: &Jobs,
     item: &Item,
     width: f32,
-    playing: bool,
+    playback: Playback,
 ) -> bool {
     let pad = 16.0;
     let art_size = width - pad * 2.0;
     let height = art_size + pad * 2.0 + 52.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-    let bg = if resp.hovered() { palette.bg_hover } else { palette.bg_raise };
-    ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), bg);
-    let art_rect = Rect::from_min_size(Pos2::new(rect.left() + pad, rect.top() + pad), Vec2::splat(art_size));
+    // Entrance: a short, decelerating rise with the surface fading in, so a
+    // shelf that lands mid-scroll settles instead of popping.
+    let enter = crate::motion::ramp(ui.ctx(), resp.id.with("enter"), crate::motion::BASE);
+    let hover = crate::motion::follow(ui.ctx(), resp.id.with("hover"), resp.hovered(), 0.16);
+    let rise = 12.0 * (1.0 - enter) - 2.0 * hover;
+    let body = rect.translate(Vec2::new(0.0, rise));
+    let alpha = enter;
+    let fill = palette.bg_raise.lerp_to_gamma(palette.bg_hover, hover);
+    ui.painter().rect_filled(body, CornerRadius::same(RADIUS), fill.gamma_multiply(alpha));
+    let art_rect = Rect::from_min_size(
+        Pos2::new(body.left() + pad, body.top() + pad),
+        Vec2::splat(art_size),
+    );
     {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(art_rect));
         art_square(
@@ -799,12 +949,16 @@ pub fn card(
             Artwork { url: item.artwork.as_deref(), label: item.title(), size: art_size, rounding: 6 },
         );
     }
+    let live = playback.is_live() || playback == Playback::Paused;
+    let title_x = body.left() + pad;
+    // The title never moves: the FAB, its glyph and the brand title colour are
+    // what say "this one is playing".
     ui.painter().text(
-        Pos2::new(rect.left() + pad, art_rect.bottom() + 21.0),
+        Pos2::new(title_x, art_rect.bottom() + 21.0),
         Align2::LEFT_CENTER,
         truncate(item.title(), ((width - pad * 2.0) / 7.4) as usize),
         bold(14.0),
-        palette.text,
+        if live { palette.brand } else { palette.text }.gamma_multiply(alpha),
     );
     let sub = item
         .artists
@@ -822,47 +976,34 @@ pub fn card(
             }
         });
     ui.painter().text(
-        Pos2::new(rect.left() + pad, art_rect.bottom() + 40.0),
+        Pos2::new(title_x, art_rect.bottom() + 40.0),
         Align2::LEFT_CENTER,
         truncate(&sub, ((width - pad * 2.0) / 6.8) as usize),
         regular(13.0),
-        palette.text_dim,
+        palette.text_dim.gamma_multiply(alpha),
     );
-    let lift = ui.ctx().animate_bool_with_time(resp.id.with("fab"), resp.hovered() || playing, 0.15);
+    // The FAB shows what the button would do for *this* card: play when idle,
+    // pause while it is the live track, a turning arc while it resolves.
+    let lift = crate::motion::follow(
+        ui.ctx(),
+        resp.id.with("fab"),
+        resp.hovered() || live,
+        0.18,
+    );
     if lift > 0.01 {
-        let radius = 22.0 * (0.82 + 0.18 * lift);
-        let fab = Rect::from_center_size(
-            Pos2::new(art_rect.right() - 28.0, art_rect.bottom() - 30.0 + 10.0 * (1.0 - lift)),
-            Vec2::splat(radius * 2.0),
+        let radius = 22.0 * (0.80 + 0.20 * lift);
+        let fab_centre = Pos2::new(
+            art_rect.right() - 28.0,
+            art_rect.bottom() - 30.0 + 12.0 * (1.0 - lift),
         );
-        ui.painter()
-            .circle_filled(fab.center(), radius, palette.brand.gamma_multiply(lift));
-        if playing {
-            eq_bars(
-                ui.painter(),
-                Pos2::new(fab.center().x, fab.center().y + 1.0),
-                13.0,
-                Color32::WHITE.gamma_multiply(lift),
-                true,
-            );
-        } else {
-            paint_icon(
-                ui.painter(),
-                Icon::Play,
-                fab.center(),
-                20.0,
-                Color32::WHITE.gamma_multiply(lift),
-            );
+        let tint = Color32::WHITE.gamma_multiply(lift * alpha);
+        ui.painter().circle_filled(fab_centre, radius, palette.brand.gamma_multiply(lift * alpha));
+        match playback {
+            Playback::Idle => paint_icon(ui.painter(), Icon::Play, fab_centre, 20.0, tint),
+            Playback::Playing => paint_icon(ui.painter(), Icon::Pause, fab_centre, 20.0, tint),
+            Playback::Paused => paint_icon(ui.painter(), Icon::Play, fab_centre, 20.0, tint),
+            Playback::Resolving => loading_arc(ui.painter(), fab_centre, 9.0, tint),
         }
-    }
-    if playing {
-        eq_bars(
-            ui.painter(),
-            Pos2::new(rect.left() + pad + 7.0, art_rect.bottom() + 21.0),
-            11.0,
-            palette.brand,
-            true,
-        );
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -870,19 +1011,59 @@ pub fn card(
     resp.clicked()
 }
 
-/// A soft sweep across a placeholder block, the app's one loading idiom.
+/// The app's one loading surface: a slow, soft highlight travelling across a
+/// dimmed block. Painted as a single gradient mesh so it costs one draw call,
+/// and it only requests frames while it is actually on screen.
 pub fn shimmer(painter: &egui::Painter, rect: Rect, palette: &Palette, rounding: u8) {
-    painter.rect_filled(rect, CornerRadius::same(rounding), palette.art_bg);
-    let t = painter.ctx().input(|i| i.time) as f32;
-    let phase = (t * 0.75).fract();
-    let sweep = rect.left() + rect.width() * (phase * 1.7 - 0.35);
-    let band = Rect::from_min_max(
-        Pos2::new(sweep - rect.width() * 0.22, rect.top()),
-        Pos2::new(sweep + rect.width() * 0.22, rect.bottom()),
-    );
-    let tint = palette.bg_raise.gamma_multiply(0.55);
-    painter.rect_filled(band.intersect(rect), CornerRadius::same(rounding), tint);
-    painter.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+    if rect.width() < 2.0 || rect.height() < 2.0 {
+        return;
+    }
+    let visible = rect.intersect(painter.clip_rect());
+    if visible.width() < 1.0 || visible.height() < 1.0 {
+        return;
+    }
+    let corner = CornerRadius::same(rounding);
+    painter.rect_filled(rect, corner, palette.art_bg);
+    let time = painter.ctx().input(|i| i.time);
+    // A whisper of breathing under the sweep keeps a static grid from reading
+    // as a frozen screenshot.
+    let breath = 0.5 + 0.5 * ((time * 1.3) as f32).sin();
+    painter.rect_filled(rect, corner, palette.bg_raise.gamma_multiply(0.10 + 0.12 * breath));
+
+    let phase = crate::motion::sweep(time, 1.9);
+    let band = (rect.width() * 0.55).max(46.0);
+    let x = rect.left() - band + (rect.width() + band) * phase;
+    let fade = (rect.height() * 0.5).min(13.0);
+    let skew = (rect.height() * 0.16).min(7.0);
+    let hi = palette.bg_hover;
+    let mut mesh = egui::Mesh::default();
+    let rows = [
+        (rect.top(), 0.0_f32),
+        (rect.top() + fade, 1.0),
+        (rect.bottom() - fade, 1.0),
+        (rect.bottom(), 0.0),
+    ];
+    for (y, vfade) in rows {
+        for c in [0.0_f32, 0.5, 1.0] {
+            let across = 1.0 - (2.0 * c - 1.0).abs();
+            let px = x - skew * ((y - rect.top()) / rect.height().max(1.0)) + band * c;
+            mesh.colored_vertex(
+                Pos2::new(px, y),
+                hi.gamma_multiply(across.powf(0.85) * vfade * 0.85),
+            );
+        }
+    }
+    for row in 0..3_u32 {
+        for col in 0..2_u32 {
+            let i = row * 3 + col;
+            mesh.add_triangle(i, i + 1, i + 3);
+            mesh.add_triangle(i + 1, i + 4, i + 3);
+        }
+    }
+    painter.with_clip_rect(visible).add(egui::Shape::mesh(mesh));
+    painter
+        .ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
 }
 
 /// A card-shaped placeholder for a shelf that has not arrived yet.
@@ -949,16 +1130,19 @@ pub fn skeleton_row(ui: &mut Ui, palette: &Palette) {
     );
 }
 
-/// The reference's `.aw-eq`: three bars bouncing while a track plays.
+/// The reference's `.aw-eq`: three bars bouncing while a track plays, frozen
+/// in place the moment it pauses — the same motion in the bar, the rows, the
+/// cards and the queue.
 pub fn eq_bars(painter: &egui::Painter, centre: Pos2, height: f32, color: Color32, playing: bool) {
     let now = painter.ctx().input(|i| i.time) as f32;
-    for (i, phase) in [0.0_f32, 0.25, 0.5].iter().enumerate() {
-        let x = centre.x + (i as f32 - 1.0) * 5.5;
+    const BARS: [(f32, f32); 3] = [(0.0, 2.6), (1.9, 3.4), (3.7, 2.1)];
+    for (i, (phase, speed)) in BARS.iter().enumerate() {
+        let x = centre.x + (i as f32 - 1.0) * 5.0;
         let swing = if playing {
-            let t = now * 2.2 + phase * std::f32::consts::TAU;
-            0.35 + (t.sin() * 0.5 + 0.5) * 0.65
+            let s = (now * speed + phase).sin() * 0.5 + 0.5;
+            0.30 + 0.70 * s.powf(0.8)
         } else {
-            0.5
+            0.55
         };
         let h = (height * swing).max(3.0);
         let bar = Rect::from_min_size(
@@ -968,7 +1152,9 @@ pub fn eq_bars(painter: &egui::Painter, centre: Pos2, height: f32, color: Color3
         painter.rect_filled(bar, CornerRadius::same(1), color);
     }
     if playing {
-        painter.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+        painter
+            .ctx()
+            .request_repaint_after(std::time::Duration::from_millis(50));
     }
 }
 
@@ -978,5 +1164,89 @@ pub fn truncate(s: &str, max: usize) -> String {
     } else {
         let cut: String = s.chars().take(max.max(8) - 1).collect();
         format!("{cut}…")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(width: f32) -> Rect {
+        Rect::from_min_size(Pos2::new(100.0, 40.0), Vec2::new(width, 60.0))
+    }
+
+    #[test]
+    fn playback_reads_one_state_for_every_control() {
+        assert_eq!(Playback::of(false, true, false), Playback::Idle);
+        assert_eq!(Playback::of(true, false, false), Playback::Playing);
+        assert_eq!(Playback::of(true, true, false), Playback::Paused);
+        assert_eq!(Playback::of(true, false, true), Playback::Resolving);
+        assert_eq!(Playback::of(false, false, true), Playback::Resolving);
+        assert_eq!(Playback::Playing.control(), Icon::Pause);
+        assert_eq!(Playback::Paused.control(), Icon::Play);
+        assert_eq!(Playback::Idle.control(), Icon::Play);
+        assert!(Playback::Playing.is_live());
+        assert!(!Playback::Paused.is_live());
+    }
+
+    #[test]
+    fn row_state_maps_the_sink_onto_a_glyph() {
+        let mut state = RowState {
+            playing: true,
+            paused: false,
+            resolving: false,
+            liked: false,
+            saved: None,
+            index: None,
+        };
+        assert_eq!(state.playback(), Playback::Playing);
+        state.paused = true;
+        assert_eq!(state.playback(), Playback::Paused);
+        state.resolving = true;
+        assert_eq!(state.playback(), Playback::Resolving);
+        state.playing = false;
+        state.resolving = false;
+        assert_eq!(state.playback(), Playback::Idle);
+    }
+
+    #[test]
+    fn row_actions_stay_inside_the_row_and_never_overlap() {
+        for width in [320.0_f32, 480.0, 720.0, 1100.0] {
+            let r = rect(width);
+            let a = row_actions(r);
+            let box_of = |p: Pos2| Rect::from_center_size(p, Vec2::splat(28.0));
+            let (like, play, more) = (box_of(a.like), box_of(a.play), box_of(a.more));
+            assert!(!like.intersects(play), "like/play overlap at {width}");
+            assert!(!play.intersects(more), "play/more overlap at {width}");
+            assert!(more.right() <= r.right(), "menu button past the row edge at {width}");
+            assert!(a.duration_right < like.left(), "duration runs under the like at {width}");
+            // The duration is right-aligned at `duration_right` and the offline
+            // badge sits 22 px further left, so the two never touch.
+            let badge = Rect::from_center_size(Pos2::new(a.duration_right - 8.0, r.center().y), Vec2::splat(14.0));
+            assert!(badge.right() < a.duration_right, "badge overlaps the duration at {width}");
+        }
+    }
+
+    #[test]
+    fn a_rows_cover_sits_in_the_same_place_whatever_is_playing() {
+        for width in [360.0_f32, 720.0, 1000.0] {
+            let r = rect(width);
+            let art = row_art_rect(r, false);
+            // the badge paints inside the cover, so it can never reach the title
+            assert!(art.left() >= r.left());
+            assert!(art.right() + 12.0 <= row_actions(r).like.x);
+            // a numbered row indents once, by the width of its number column
+            let numbered = row_art_rect(r, true);
+            assert_eq!(numbered.left() - art.left(), 30.0);
+            assert_eq!(numbered.top(), art.top());
+        }
+    }
+
+    #[test]
+    fn truncate_keeps_short_text_and_marks_long_text() {
+        assert_eq!(truncate("Creep", 20), "Creep");
+        let long = truncate("A very long song title that will not fit here", 12);
+        assert!(long.ends_with('…'));
+        assert_eq!(long.chars().count(), 12);
     }
 }

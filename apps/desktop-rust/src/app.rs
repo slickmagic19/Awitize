@@ -225,6 +225,45 @@ fn upd_bottom_from(top: f32, height: f32) -> Option<(f32, f32)> {
     if height > 0.0 { Some((top - height, top)) } else { None }
 }
 
+/// Standard width of every floating menu.
+const MENU_W: f32 = 212.0;
+
+/// Where a menu opens from the control that owns it: right-aligned under the
+/// control, flipped above it when the window runs out of room below, and kept
+/// inside the window with an 8 px gutter. Anchoring to the control (rather
+/// than the text cursor) is what stops a row's menu from landing on top of the
+/// song underneath it.
+fn menu_anchor(anchor: Rect, size: Vec2, screen: Rect) -> Pos2 {
+    let gap = 6.0;
+    let gutter = 8.0;
+    let max_x = (screen.right() - size.x - gutter).max(screen.left() + gutter);
+    let x = (anchor.right() - size.x).clamp(screen.left() + gutter, max_x);
+    let below = anchor.bottom() + gap;
+    let y = if below + size.y > screen.bottom() - gutter {
+        (anchor.top() - size.y - gap).max(screen.top() + gutter)
+    } else {
+        below
+    };
+    Pos2::new(x, y)
+}
+
+/// True when this frame's primary press landed outside every rect in `keep`.
+/// Used by every popover so a click anywhere else dismisses it.
+fn clicked_outside(ctx: &egui::Context, keep: &[Rect]) -> bool {
+    let (pressed, pos) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.interact_pos()));
+    if !pressed {
+        return false;
+    }
+    match pos {
+        Some(p) => !inside_any(keep, p),
+        None => true,
+    }
+}
+
+fn inside_any(rects: &[Rect], pos: Pos2) -> bool {
+    rects.iter().any(|r| r.contains(pos))
+}
+
 struct Audit {
     stage: u8,
     started: Instant,
@@ -328,6 +367,7 @@ pub struct App {
     search_focus: bool,
     search_rect: Option<[f32; 4]>,
     row_rect: Option<[f32; 4]>,
+    row_menu_rect: Option<Rect>,
     rows_shown: usize,
     banner: String,
 
@@ -338,6 +378,7 @@ pub struct App {
 
     explore: Option<Explore>,
     explore_loading: bool,
+    explore_error: Option<String>,
     because: Option<(String, Vec<Item>)>,
 
     current: Option<Item>,
@@ -370,7 +411,9 @@ pub struct App {
     last_probe: Instant,
 
     toasts: Vec<Toast>,
-    menu: Option<(String, Pos2)>,
+    menu: Option<(String, Rect)>,
+    theme_btn: Option<Rect>,
+    menu_btn: Option<Rect>,
     queue_open: bool,
     dialog_playlist: Option<Option<Item>>,
     dialog_name: String,
@@ -425,6 +468,7 @@ impl App {
             search_focus: false,
             search_rect: None,
             row_rect: None,
+            row_menu_rect: None,
             rows_shown: LIST_PAGE,
             banner: String::new(),
             detail: None,
@@ -433,6 +477,7 @@ impl App {
             nav_fwd: Vec::new(),
             explore: None,
             explore_loading: false,
+            explore_error: None,
             because: None,
             current: None,
             playing: false,
@@ -462,6 +507,8 @@ impl App {
             last_probe: Instant::now(),
             toasts: Vec::new(),
             menu: None,
+            theme_btn: None,
+            menu_btn: None,
             queue_open: false,
             dialog_playlist: None,
             dialog_name: String::new(),
@@ -543,6 +590,7 @@ impl App {
             return;
         }
         self.explore_loading = true;
+        self.explore_error = None;
         let api = self.api.clone();
         let country = self.store.settings.country.clone();
         self.jobs.spawn(move |tx| {
@@ -577,6 +625,10 @@ impl App {
         self.searching = true;
         self.search_failed = false;
         self.banner.clear();
+        if self.detail.is_some() {
+            self.nav_record();
+            self.detail = None;
+        }
         self.view = View::Search;
         let api = self.api.clone();
         if self.tab == Tab::All {
@@ -716,6 +768,13 @@ impl App {
         }
     }
 
+    /// The single playback state for any item on screen: cards, rows and the
+    /// queue all ask this, so every glyph agrees with the player bar.
+    fn playback_for(&self, item: &Item) -> ui::Playback {
+        let loaded = self.is_current(item);
+        ui::Playback::of(loaded, !self.playing, loaded && self.resolving.is_some())
+    }
+
     fn play_list(&mut self, items: Vec<Item>, idx: usize) {
         let items: Vec<Item> = items.into_iter().filter(|i| i.playable()).collect();
         if items.is_empty() {
@@ -794,9 +853,16 @@ impl App {
                 self.queue_idx = 0;
                 self.play_current();
             } else {
+                // End of the queue with no repeat: the player is empty again,
+                // so the bar, the rows and the cards all agree that nothing is
+                // loaded. A stopped sink cannot be resumed by Play.
                 self.audio.stop();
                 self.playing = false;
                 self.position = 0.0;
+                self.duration = 0.0;
+                self.resolving = None;
+                self.resolving_since = None;
+                self.current = None;
             }
             return;
         }
@@ -883,8 +949,16 @@ impl App {
                 Msg::Explore(res) => {
                     self.explore_loading = false;
                     match res {
-                        Ok(ex) => self.explore = Some(ex),
-                        Err(e) => self.err(e),
+                        Ok(ex) => {
+                            self.explore = Some(ex);
+                            self.explore_error = None;
+                        }
+                        Err(e) => {
+                            // A failed shelf must not leave the page shimmering
+                            // forever: it becomes a retryable empty state.
+                            self.explore_error = Some(e.clone());
+                            self.err(e);
+                        }
                     }
                 }
                 Msg::Album { seq, result } => {
@@ -1078,9 +1152,17 @@ impl App {
                     Err(e) => self.err(e),
                 },
                 Msg::Online(online) => {
-                    self.online = online;
-                    if !online {
-                        self.view = View::Library;
+                    // The probe only colours the status chips. It must never
+                    // navigate: a failed /connectivity call used to drop the
+                    // listener straight into Your Library, so every transient
+                    // blip looked like the app had changed tabs on its own.
+                    if online != self.online {
+                        self.online = online;
+                        if online {
+                            self.info("Back online.");
+                        } else {
+                            self.info("Offline — downloads still play.");
+                        }
                     }
                 }
                 Msg::Artwork { url, bytes } => {
@@ -1289,8 +1371,9 @@ impl App {
                 }
             });
 
+        let enter = crate::motion::ramp(ctx, egui::Id::new("sync-in"), crate::motion::BASE);
         egui::Area::new(egui::Id::new("sync-panel"))
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, 10.0 * (1.0 - enter)))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 Frame::new()
@@ -1305,6 +1388,7 @@ impl App {
                     })
                     .inner_margin(Margin::same(18))
                     .show(ui, |ui| {
+                        ui.set_opacity(enter);
                         ui.set_width(344.0);
                         ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
 
@@ -1399,26 +1483,27 @@ impl App {
 
                                 ui.add_space(12.0);
                                 if self.sync_phase == SyncPhase::Linked {
-                                    ui.horizontal(|ui| {
-                                        let text = "Phone connected";
-                                        let w = 120.0;
-                                        ui.add_space(((ui.available_width() - w) * 0.5).max(0.0));
-                                        let (r, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-                                        ui::paint_icon(ui.painter(), Icon::Check, r.center(), 15.0, p.brand);
-                                        ui.add_space(7.0);
-                                        ui.label(RichText::new(text).font(ui::bold(13.0)).color(p.text));
+                                    ui.vertical_centered(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(((ui.available_width() - 132.0) * 0.5).max(0.0));
+                                            let (r, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                                            ui::paint_icon(ui.painter(), Icon::Check, r.center(), 15.0, p.brand);
+                                            ui.add_space(7.0);
+                                            ui.label(RichText::new("Phone connected").font(ui::bold(13.0)).color(p.text));
+                                        });
                                     });
                                 } else {
                                     ui.horizontal(|ui| {
-                                        let w = 300.0;
-                                        ui.add_space(((ui.available_width() - w) * 0.5).max(0.0));
-                                        let (r, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                                        let (r, _) = ui.allocate_exact_size(Vec2::new(15.0, 18.0), Sense::hover());
                                         ui.put(r, egui::Spinner::new().size(13.0).color(p.brand));
                                         ui.add_space(7.0);
-                                        ui.label(
-                                            RichText::new("Open Awitize on Android → Sync → scan this code")
-                                                .font(ui::regular(13.0))
-                                                .color(p.text_dim),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("Open Awitize on Android → Sync → scan this code")
+                                                    .font(ui::regular(12.5))
+                                                    .color(p.text_dim),
+                                            )
+                                            .wrap(),
                                         );
                                     });
                                 }
@@ -1704,6 +1789,8 @@ impl App {
                 self.art.clear();
                 self.detail = None;
                 self.explore = None;
+                self.explore_loading = false;
+                self.explore_error = None;
                 self.because = None;
                 self.ok("Caches cleared.");
             }
@@ -1742,16 +1829,11 @@ impl App {
             Act::Prev => self.prev_track(),
             Act::OpenMood(title, params) => self.open_mood(title, &params),
             Act::SetView(v) => {
-                let target = if !self.online && v != View::Library {
-                    self.info("Offline — downloads only until the connection is back.");
-                    View::Library
-                } else {
-                    v
-                };
-                if target != self.view || self.detail.is_some() {
+                if v != self.view || self.detail.is_some() {
                     self.nav_record();
-                    self.view = target;
+                    self.view = v;
                     self.detail = None;
+                    self.rows_shown = LIST_PAGE;
                 }
             }
             Act::SetTab(tab) => {
@@ -2056,7 +2138,14 @@ impl App {
     fn take_shot(&mut self, ctx: &egui::Context) {
         let Some(name) = self.shot_pending.clone() else { return };
         let any = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Screenshot { .. })));
-        self.log(&format!("take_shot {name} event={any}"));
+        self.log(&format!(
+            "take_shot {name} event={any} playing={} resolving={} menu={:?} row_menu={:?} view={:?}",
+            self.playing,
+            self.resolving.is_some(),
+            self.menu,
+            self.row_menu_rect,
+            self.view
+        ));
         let image = ctx.input(|i| {
             i.events.iter().find_map(|e| match e {
                 egui::Event::Screenshot { image, .. } => Some(image.clone()),
@@ -2117,6 +2206,37 @@ impl App {
             }
             4 if reach(4000) => {
                 self.request_shot(ctx, "03-search");
+                state.stage = 40;
+                state.mark = Instant::now();
+            }
+            40 if reach(900) => {
+                if !self.search_items.is_empty() {
+                    self.acts.push(Act::PlayList(self.search_items.clone(), 0));
+                }
+                state.stage = 41;
+                state.mark = Instant::now();
+            }
+            41 if reach(2800) => {
+                self.request_shot(ctx, "03b-selected");
+                state.stage = 42;
+                state.mark = Instant::now();
+            }
+            42 if reach(900) => {
+                if let (Some(first), Some(rect)) = (self.search_items.first().cloned(), self.row_menu_rect) {
+                    self.menu = Some((first.key(), rect));
+                }
+                state.stage = 43;
+                state.mark = Instant::now();
+            }
+            43 if reach(1400) => {
+                self.request_shot(ctx, "03c-menu");
+                state.stage = 44;
+                state.mark = Instant::now();
+            }
+            // The screenshot event lands a frame later, so state that the shot
+            // is meant to show is only torn down after it has landed.
+            44 if reach(1200) => {
+                self.menu = None;
                 state.stage = 5;
                 state.mark = Instant::now();
             }
@@ -2149,6 +2269,21 @@ impl App {
             }
             8 if reach(6000) => {
                 self.request_shot(ctx, "05-playing");
+                state.stage = 80;
+                state.mark = Instant::now();
+            }
+            80 if reach(700) => {
+                self.acts.push(Act::TogglePlay);
+                state.stage = 81;
+                state.mark = Instant::now();
+            }
+            81 if reach(900) => {
+                self.request_shot(ctx, "05b-paused");
+                state.stage = 82;
+                state.mark = Instant::now();
+            }
+            82 if reach(1200) => {
+                self.acts.push(Act::TogglePlay);
                 state.stage = 9;
                 state.mark = Instant::now();
             }
@@ -2203,7 +2338,7 @@ impl App {
             19 if reach(1600) => {
                 self.view = View::Search;
                 if let Some(first) = self.search_items.first().cloned() {
-                    self.menu = Some((first.key(), egui::Pos2::new(430.0, 250.0)));
+                    self.menu = Some((first.key(), Rect::from_min_size(Pos2::new(430.0, 250.0), Vec2::splat(1.0))));
                 }
                 state.stage = 20;
                 state.mark = Instant::now();
@@ -2341,22 +2476,23 @@ impl App {
             return;
         }
         self.last_tick = Instant::now();
-        // The sink is the truth: rows, the player bar and the app flag all read
-        // from it, so a track that pauses itself can never leave a stale icon.
-        if self.resolving.is_none() && self.current.is_some() {
-            let playing = self.audio.available() && !self.audio.is_paused() && self.duration > 0.0;
-            if playing != self.playing {
-                self.playing = playing;
-                ctx.request_repaint();
-            }
-        }
+        // The sink is the truth. One flag drives the bar, every row, every card
+        // and the queue, so a track that pauses itself (or runs out) can never
+        // leave a stale glyph anywhere in the shell.
         if self.resolving.is_none() {
             let pos = self.audio.position();
             if pos > 0.0 || !self.audio.is_paused() {
                 self.position = pos;
             }
-            let playing = self.current.is_some() && !self.audio.is_paused() && !self.audio.finished() && self.audio.position() > 0.0;
-            self.playing = playing;
+            let live = self.current.is_some()
+                && self.audio.available()
+                && !self.audio.is_paused()
+                && !self.audio.finished()
+                && self.duration > 0.0;
+            if live != self.playing {
+                self.playing = live;
+                ctx.request_repaint();
+            }
             if self.audio.finished() && self.current.is_some() && self.position > 0.5 {
                 self.next_track(true);
             }
@@ -2391,7 +2527,7 @@ impl App {
             .show(ctx, |ui| {
                 let full = ui.available_rect_before_wrap();
                 ui.painter().rect_filled(full, CornerRadius::ZERO, p.bg_base);
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(full.center(), Vec2::new(760.0, 420.0))));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(full.center(), Vec2::new(760.0, 560.0))));
                 child.vertical_centered(|ui| {
                     ui.add_space(26.0);
                     ui.label(RichText::new("Awitize").font(ui::bold(38.0)).color(p.text));
@@ -2438,8 +2574,7 @@ impl App {
                                     Vec2::splat(30.0),
                                 );
                                 ui.painter().circle_filled(btn.center(), 15.0, p.elev);
-                                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(btn));
-                                if ui::icon_button(&mut child, &p, Icon::Photo, 15.0, p.text).clicked() {
+                                if ui::ghost_icon_button(ui, &p, Icon::Photo, btn, 15.0, p.text).clicked() {
                                     self.pick_photo(profile.id.clone());
                                 }
                             }
@@ -2459,8 +2594,7 @@ impl App {
                                     Vec2::splat(22.0),
                                 );
                                 ui.painter().circle_filled(del.center(), 11.0, p.elev);
-                                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(del));
-                                if ui::icon_button(&mut child, &p, Icon::Trash, 13.0, p.text_dim).clicked() {
+                                if ui::ghost_icon_button(ui, &p, Icon::Trash, del, 13.0, p.text_dim).clicked() {
                                     self.acts.push(Act::DeleteProfile(profile.id.clone()));
                                 }
                             }
@@ -2586,32 +2720,41 @@ impl App {
             (View::Search, "Search", Icon::Search),
             (View::Library, "Your Library", Icon::Library),
         ] {
-            let locked = !self.online && view != View::Library;
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
             let active = self.view == view && self.screen == Screen::Main;
-            if (active || resp.hovered()) && !locked {
-                ui.painter().rect_filled(rect, CornerRadius::same(8), p.bg_hover);
+            // The highlight follows both hover and selection on one eased
+            // curve, so switching tabs reads as a move, not a blink.
+            let lit = crate::motion::follow(
+                ui.ctx(),
+                resp.id.with("nav"),
+                active || resp.hovered(),
+                crate::motion::FAST + 0.02,
+            );
+            if lit > 0.01 {
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same(8),
+                    p.bg_hover.gamma_multiply(lit),
+                );
             }
-            let tint = if locked {
-                p.text_dim.linear_multiply(0.5)
-            } else if active {
-                p.text
-            } else {
-                p.text_dim
-            };
+            let tint = p.text_dim.lerp_to_gamma(p.text, lit);
             let icon_centre = Pos2::new(rect.left() + 21.0, rect.center().y);
             ui::paint_icon(ui.painter(), icon, icon_centre, 18.0, tint);
             ui.painter().text(
                 Pos2::new(rect.left() + 42.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 label,
-                ui::bold(14.0),
+                if active { ui::bold(14.0) } else { ui::regular(14.0) },
                 tint,
             );
+            if active {
+                let dot = Pos2::new(rect.right() - 12.0, rect.center().y);
+                ui.painter().circle_filled(dot, 2.5, p.brand.gamma_multiply(lit));
+            }
             if resp.clicked() {
                 self.acts.push(Act::SetView(view));
             }
-            if !locked && resp.hovered() {
+            if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }
@@ -2753,6 +2896,8 @@ impl App {
             Pos2::new(menu_box.left() - 104.0, profile_row.center().y - 13.0),
             Vec2::new(96.0, 26.0),
         );
+        self.theme_btn = Some(theme_box);
+        self.menu_btn = Some(menu_box);
         let theme_resp = ui.interact(theme_box, egui::Id::new("theme-chip"), Sense::click());
         let bg = if theme_resp.hovered() { p.bg_hover } else { Color32::TRANSPARENT };
         painter.rect_filled(theme_box, CornerRadius::same(13), bg);
@@ -2922,12 +3067,27 @@ impl App {
             let color = if self.search_failed { p.danger } else { p.text_dim };
             ui.label(RichText::new(&self.banner).size(13.0).color(color));
         }
-        match self.view {
-            View::Home => self.home_ui(ui),
-            View::Explore => self.explore_ui(ui),
-            View::Search => self.search_ui(ui),
-            View::Library => self.library_ui(ui),
+        // Each page gets its own animation id, so a tab change enters with a
+        // short fade and lift instead of swapping in a hard cut.
+        let page = match self.view {
+            View::Home => 0u8,
+            View::Explore => 1,
+            View::Search => 2,
+            View::Library => 3,
+        };
+        let enter = crate::motion::ramp(ui.ctx(), ui.id().with(("page", page)), crate::motion::SLOW);
+        if enter < 0.999 {
+            ui.add_space(8.0 * (1.0 - enter));
         }
+        ui.scope(|ui| {
+            ui.set_opacity(enter);
+            match self.view {
+                View::Home => self.home_ui(ui),
+                View::Explore => self.explore_ui(ui),
+                View::Search => self.search_ui(ui),
+                View::Library => self.library_ui(ui),
+            }
+        });
     }
 
     fn greeting(&self) -> &'static str {
@@ -3000,12 +3160,25 @@ impl App {
                 self.shelf(ui, "Artists to explore", "Trending artists right now", &ex.chart_artists, false);
             }
             self.explore = explore;
-            if self.explore.is_none() && self.explore_loading {
-                ui.add_space(24.0);
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new("Loading shelves…").color(p.text_dim));
-                });
+            if self.explore.is_none() {
+                if let Some(err) = self.explore_error.clone() {
+                    self.shelf_error(ui, &err);
+                } else {
+                    ui::section_header(ui, &p, "Trending now", Some("What the charts are playing"));
+                    let gap = 14.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for i in 0..5 {
+                            let enter =
+                                crate::motion::ramp(ui.ctx(), ui.id().with(("home-skel", i)), crate::motion::BASE + 0.03 * i as f32);
+                            ui.scope(|ui| {
+                                ui.set_opacity(enter);
+                                ui.add_space(10.0 * (1.0 - enter));
+                                ui::skeleton_card(ui, &p, 180.0);
+                            });
+                        }
+                    });
+                }
             }
             if let Some(history) = Some(self.store.history()) {
                 if !history.is_empty() {
@@ -3076,31 +3249,81 @@ impl App {
                 self.explore = explore;
             } else {
                 self.explore = explore;
-                ui.add_space(18.0);
-                ui.horizontal(|ui| {
-                    for _ in 0..6 {
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(84.0, 34.0), Sense::hover());
-                        ui::shimmer(ui.painter(), r, &p, 9);
-                        ui.add_space(6.0);
-                    }
-                });
-                ui.add_space(18.0);
-                let avail = ui.available_width();
-                let gap = 16.0;
-                let cols = (((avail + gap) / (180.0 + gap)).floor() as usize).max(1);
-                let width = ((avail - gap * cols.saturating_sub(1) as f32) / cols as f32).max(140.0);
-                for _ in 0..2 {
+                if let Some(err) = self.explore_error.clone() {
+                    self.shelf_error(ui, &err);
+                } else {
+                    ui.add_space(18.0);
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for _ in 0..cols {
-                            ui::skeleton_card(ui, &p, width);
+                        for i in 0..6 {
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(84.0, 34.0), Sense::hover());
+                            let enter =
+                                crate::motion::ramp(ui.ctx(), ui.id().with(("chip-skel", i)), crate::motion::BASE);
+                            ui::shimmer(
+                                ui.painter(),
+                                r.translate(Vec2::new(0.0, 4.0 * (1.0 - enter))),
+                                &p,
+                                17,
+                            );
+                            ui.add_space(6.0);
                         }
                     });
-                    ui.add_space(14.0);
+                    ui.add_space(18.0);
+                    let avail = ui.available_width();
+                    let gap = 16.0;
+                    let cols = (((avail + gap) / (180.0 + gap)).floor() as usize).max(1);
+                    let width = ((avail - gap * cols.saturating_sub(1) as f32) / cols as f32).max(140.0);
+                    for row in 0..2 {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for col in 0..cols {
+                                let id = ui.id().with(("card-skel", row, col));
+                                let enter = crate::motion::ramp(ui.ctx(), id, crate::motion::BASE + 0.03 * (row * cols + col) as f32);
+                                ui.scope(|ui| {
+                                    ui.set_opacity(enter);
+                                    ui.add_space(10.0 * (1.0 - enter));
+                                    ui::skeleton_card(ui, &p, width);
+                                });
+                            }
+                        });
+                        ui.add_space(14.0);
+                    }
                 }
             }
             ui.add_space(24.0);
         });
+    }
+
+    /// One empty/error panel for a shelf that could not load — never a page of
+    /// shimmer that never resolves.
+    fn shelf_error(&mut self, ui: &mut egui::Ui, err: &str) {
+        let p = self.palette();
+        ui.add_space(18.0);
+        Frame::new()
+            .fill(p.bg_raise)
+            .corner_radius(CornerRadius::same(12))
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .inner_margin(Margin::symmetric(18, 16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                    ui::paint_icon(ui.painter(), Icon::CloudOff, r.center(), 18.0, p.text_dim);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(if self.online { "Couldn't load this shelf." } else { "You're offline." })
+                                .font(ui::bold(14.0))
+                                .color(p.text),
+                        );
+                        ui.label(RichText::new(ui::truncate(err, 90)).font(ui::regular(12.0)).color(p.text_dim));
+                    });
+                });
+                ui.add_space(10.0);
+                if ui::mini_button(ui, &p, "Try again", false).clicked() {
+                    self.explore_error = None;
+                    self.ensure_explore();
+                }
+            });
     }
 
     fn card_click(&mut self, item: &Item) {
@@ -3141,7 +3364,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for item in chunk {
-                    let live = self.is_current(item);
+                    let live = self.playback_for(item);
                     if ui::card(ui, &p, &mut self.art, &self.jobs, item, width, live) {
                         picked = Some(item.clone());
                     }
@@ -3175,7 +3398,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = gap;
             ui.horizontal(|ui| {
                 for item in items.iter().take(24) {
-                    let live = self.is_current(item);
+                    let live = self.playback_for(item);
                     if ui::card(ui, &p, &mut self.art, &self.jobs, item, 180.0, live) {
                         self.card_click(item);
                     }
@@ -3231,7 +3454,13 @@ impl App {
         ui.add_space(14.0);
 
         if !self.q.trim().is_empty() {
-            let count = format!("{} tracks", self.search_items.len());
+            let unit = match self.tab {
+                Tab::Albums => "albums",
+                Tab::Artists => "artists",
+                Tab::Videos => "videos",
+                _ => "tracks",
+            };
+            let count = format!("{} {unit}", self.search_items.len());
             ui::heading(ui, &p, &format!("Results for \"{}\"", self.q.trim()), Some(&count));
         }
         ui.add_space(6.0);
@@ -3316,6 +3545,9 @@ impl App {
             if idx == 0 {
                 let r = ui.min_rect();
                 self.row_rect = Some([r.left(), r.bottom() - 62.0, r.width(), 62.0]);
+                if action.menu_rect != Rect::NOTHING && ui.is_rect_visible(action.menu_rect) {
+                    self.row_menu_rect = Some(action.menu_rect);
+                }
             }
             if action.like {
                 self.acts.push(Act::Like(item.clone()));
@@ -3324,7 +3556,7 @@ impl App {
                 self.acts.push(Act::TogglePlay);
             }
             if action.menu {
-                self.menu = Some((item.key(), ui.cursor().left_top()));
+                self.menu = Some((item.key(), action.menu_rect));
             }
             if action.play {
                 play_at = Some(idx);
@@ -3397,12 +3629,11 @@ impl App {
                         FontId::proportional(12.0),
                         p.text_dim,
                     );
-                    let del = Rect::from_center_size(Pos2::new(rect.right() - 26.0, rect.center().y), Vec2::splat(22.0));
-                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(del));
-                    if ui::icon_button(&mut child, &p, Icon::Trash, 16.0, p.text_dim).clicked() {
+                    let del = Rect::from_center_size(Pos2::new(rect.right() - 26.0, rect.center().y), Vec2::splat(28.0));
+                    let removed = ui::ghost_icon_button(ui, &p, Icon::Trash, del, 16.0, p.text_dim).clicked();
+                    if removed {
                         self.acts.push(Act::DeletePlaylist(pl.id.clone()));
-                    }
-                    if resp.clicked() {
+                    } else if resp.clicked() {
                         self.open_local_playlist(&pl.id);
                     }
                 }
@@ -3444,12 +3675,11 @@ impl App {
                         FontId::proportional(11.5),
                         p.text_dim,
                     );
-                    let del = Rect::from_center_size(Pos2::new(rect.right() - 26.0, rect.center().y), Vec2::splat(22.0));
-                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(del));
-                    if ui::icon_button(&mut child, &p, Icon::Trash, 16.0, p.text_dim).clicked() {
+                    let del = Rect::from_center_size(Pos2::new(rect.right() - 26.0, rect.center().y), Vec2::splat(28.0));
+                    let removed = ui::ghost_icon_button(ui, &p, Icon::Trash, del, 16.0, p.text_dim).clicked();
+                    if removed {
                         self.acts.push(Act::Unsave(vid.clone()));
-                    }
-                    if resp.clicked() && item.playable() {
+                    } else if resp.clicked() && item.playable() {
                         self.acts.push(Act::Play(item.clone()));
                     }
                 }
@@ -3564,32 +3794,57 @@ impl App {
         x += btn * 0.5 + gap + play * 0.5;
         let play_rect = Rect::from_center_size(Pos2::new(x, transport_y), Vec2::splat(play));
         let play_resp = ui.interact(play_rect, ui.id().with("t-play"), Sense::click());
-        let hover_t = ui.ctx().animate_bool_with_time(play_resp.id.with("hov"), play_resp.hovered(), 0.15);
-        let radius = play * 0.5 * (1.0 + 0.05 * hover_t);
+        let hover_t = crate::motion::follow(ui.ctx(), play_resp.id.with("hov"), play_resp.hovered(), crate::motion::FAST);
+        let pressed = crate::motion::follow(
+            ui.ctx(),
+            play_resp.id.with("press"),
+            play_resp.is_pointer_button_down_on(),
+            0.08,
+        );
+        let radius = play * 0.5 * (1.0 + 0.05 * hover_t - 0.05 * pressed);
+        let ready = self.current.is_some();
         ui.painter().circle_filled(
             play_rect.center(),
             radius,
-            p.brand.lerp_to_gamma(p.brand_hover, hover_t),
+            p.brand.lerp_to_gamma(p.brand_hover, hover_t).gamma_multiply(if ready { 1.0 } else { 0.45 }),
         );
-        // play and pause cross-fade, so the button morphs instead of blinking
-        let live = ui.ctx().animate_bool_with_time(play_resp.id.with("state"), self.playing, 0.16);
-        if live < 0.999 {
-            ui::paint_icon(
-                ui.painter(),
-                Icon::Play,
-                Pos2::new(play_rect.center().x + 1.5 * (1.0 - live), play_rect.center().y),
-                19.0,
-                Color32::WHITE.gamma_multiply(1.0 - live),
-            );
-        }
-        if live > 0.001 {
-            ui::paint_icon(
-                ui.painter(),
-                Icon::Pause,
-                play_rect.center(),
-                19.0,
-                Color32::WHITE.gamma_multiply(live),
-            );
+        // play and pause cross-fade, so the button morphs instead of blinking;
+        // while a stream resolves the same button turns into the loading arc,
+        // exactly like the one on the row and the card that started it.
+        let state = if !ready {
+            ui::Playback::Idle
+        } else if self.resolving.is_some() {
+            ui::Playback::Resolving
+        } else if self.playing {
+            ui::Playback::Playing
+        } else {
+            ui::Playback::Paused
+        };
+        let live = crate::motion::follow(ui.ctx(), play_resp.id.with("state"), self.playing, 0.16);
+        match state {
+            ui::Playback::Resolving => {
+                ui::loading_arc(ui.painter(), play_rect.center(), 9.0, Color32::WHITE);
+            }
+            _ => {
+                if live < 0.999 {
+                    ui::paint_icon(
+                        ui.painter(),
+                        Icon::Play,
+                        Pos2::new(play_rect.center().x + 1.5 * (1.0 - live), play_rect.center().y),
+                        19.0,
+                        Color32::WHITE.gamma_multiply((1.0 - live) * if ready { 1.0 } else { 0.6 }),
+                    );
+                }
+                if live > 0.001 {
+                    ui::paint_icon(
+                        ui.painter(),
+                        Icon::Pause,
+                        play_rect.center(),
+                        19.0,
+                        Color32::WHITE.gamma_multiply(live),
+                    );
+                }
+            }
         }
         if play_resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -3719,7 +3974,7 @@ impl App {
             + profile_rows.len() as f32 * row_h
             + (profile_rows.len() as f32 - 1.0) * 2.0;
 
-        egui::Area::new(egui::Id::new("account-menu"))
+        let shown = egui::Area::new(egui::Id::new("account-menu"))
             .anchor(
                 Align2::LEFT_BOTTOM,
                 Vec2::new(12.0, -(self.footer_h + 6.0)),
@@ -3823,7 +4078,11 @@ impl App {
                         draw_rows(&profile_rows, &mut y);
                     });
             });
-        if close {
+        let mut keep = vec![shown.response.rect];
+        if let Some(b) = self.menu_btn {
+            keep.push(b);
+        }
+        if close || clicked_outside(ctx, &keep) {
             self.menu_open = false;
         }
     }
@@ -3834,7 +4093,7 @@ impl App {
         }
         let p = self.palette();
         let mut close = false;
-        egui::Area::new(egui::Id::new("theme-picker"))
+        let shown = egui::Area::new(egui::Id::new("theme-picker"))
             .anchor(Align2::LEFT_BOTTOM, Vec2::new(14.0, -(self.footer_h + 54.0)))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -3919,7 +4178,11 @@ impl App {
                         });
                     });
             });
-        if close {
+        let mut keep = vec![shown.response.rect];
+        if let Some(b) = self.theme_btn {
+            keep.push(b);
+        }
+        if close || clicked_outside(ctx, &keep) {
             self.theme_open = false;
         }
     }
@@ -3975,7 +4238,8 @@ impl App {
                         );
                         let text_left = art_rect.right() + 10.0;
                         let dur = item.duration_label();
-                        let text_right = rect.right() - if dur.is_empty() { 8.0 } else { 46.0 };
+                        let glyph_w = if current { 26.0 } else if dur.is_empty() { 0.0 } else { 46.0 };
+                        let text_right = rect.right() - 8.0 - glyph_w;
                         let chars = ((text_right - text_left) / 6.8).max(6.0) as usize;
                         ui.painter().text(
                             Pos2::new(text_left, rect.center().y - 8.0),
@@ -3991,7 +4255,20 @@ impl App {
                             ui::regular(11.5),
                             p.text_dim,
                         );
-                        if !dur.is_empty() {
+                        if current {
+                            // The queue shows the same transport glyph as the
+                            // row and the bar, so "playing" reads identically
+                            // wherever it appears.
+                            let state = self.playback_for(item);
+                            ui::paint_control(
+                                ui.painter(),
+                                &p,
+                                Pos2::new(rect.right() - 18.0, rect.center().y),
+                                14.0,
+                                state,
+                                p.text_dim,
+                            );
+                        } else if !dur.is_empty() {
                             ui.painter().text(
                                 Pos2::new(rect.right() - 8.0, rect.center().y),
                                 Align2::RIGHT_CENTER,
@@ -4027,7 +4304,9 @@ impl App {
                     });
                 });
                 if let Some(item) = &item {
-                    let art = (ui.available_height() * 0.42).clamp(140.0, 380.0);
+                    // The sleeve gives the lyrics the room they need: a third
+                    // of the height, capped, instead of eating the pane.
+                    let art = (ui.available_height() * 0.32).clamp(120.0, 300.0);
                     ui.vertical_centered(|ui| {
                         let (rect, _) = ui.allocate_exact_size(Vec2::splat(art), Sense::hover());
                         let mut art_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
@@ -4049,12 +4328,15 @@ impl App {
                         ui.label(RichText::new(item.artist_line()).font(ui::regular(14.0)).color(p.text_dim));
                     });
                 }
-                ui.add_space(14.0);
+                ui.add_space(10.0);
 
                 if self.lyrics_loading {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(RichText::new("Finding lyrics…").color(p.text_dim));
+                    ui.vertical_centered(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.add_space(((ui.available_width() - 150.0) * 0.5).max(0.0));
+                            ui.spinner();
+                            ui.label(RichText::new("Finding lyrics…").color(p.text_dim));
+                        });
                     });
                 }
                 let Some(lyrics) = self.lyrics.clone() else {
@@ -4071,8 +4353,20 @@ impl App {
                 self.lyrics_active = active;
                 let rows = lyrics.lines.clone();
                 let scroll_to = active;
+                // A readable measure: lyric lines never span the whole window,
+                // and the active line is kept centred as playback moves on.
+                let column = (ui.available_width() * 0.74).min(760.0);
+                let height = ui.available_height();
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), height),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(column, height),
+                    Layout::top_down(Align::Center),
+                    |ui| {
                 ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add_space(ui.available_height() * 0.28);
+                    ui.add_space(8.0);
                     for (i, line) in rows.iter().enumerate() {
                         let is_active = Some(i) == active;
                         let is_past = active.map(|a| i < a).unwrap_or(false);
@@ -4131,6 +4425,10 @@ impl App {
                     }
                     ui.add_space(ui.available_height() * 0.4);
                 });
+                    },
+                );
+                    },
+                );
             });
     }
 
@@ -4143,14 +4441,6 @@ impl App {
         let p = self.palette();
         let kicker = detail.kicker.clone();
         ScrollArea::vertical().auto_shrink([false, false]).id_salt("detail").show(ui, |ui| {
-            ui.add_space(18.0);
-            ui.horizontal(|ui| {
-                if ui::icon_button(ui, &p, Icon::Back, 18.0, p.text_dim).clicked() {
-                    self.nav_go_back();
-                }
-                ui.add_space(4.0);
-                ui.label(RichText::new(kicker.to_uppercase()).font(ui::bold(12.0)).color(p.text_dim));
-            });
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(200.0), Sense::hover());
@@ -4166,6 +4456,12 @@ impl App {
                 let meta_w = (ui.available_width() - 12.0).max(200.0);
                 ui.allocate_ui_with_layout(Vec2::new(meta_w, 200.0), Layout::top_down(Align::Min), |ui| {
                     ui.add_space(20.0);
+                    ui.label(
+                        RichText::new(kicker.to_uppercase())
+                            .font(ui::bold(11.5))
+                            .color(p.text_dim),
+                    );
+                    ui.add_space(6.0);
                     ui.label(RichText::new(&detail.title).font(ui::bold(34.0)).color(p.text));
                     ui.add_space(2.0);
                     ui.label(RichText::new(&detail.meta).font(ui::regular(14.0)).color(p.text_dim));
@@ -4194,9 +4490,14 @@ impl App {
                                 self.acts.push(Act::PlayList(detail.tracks.clone(), 0));
                             }
                         }
-                        if let Some(first) = detail.tracks.first().cloned() {
-                            if ui::chip(ui, &p, "Shuffle", false).clicked() {
-                                self.acts.push(Act::Play(first));
+                        if !detail.tracks.is_empty() {
+                            // Shuffle starts somewhere random in the collection and
+                            // leaves the mode on, instead of silently playing track 1.
+                            if ui::chip(ui, &p, "Shuffle", self.shuffle).clicked() {
+                                self.shuffle = true;
+                                let n = detail.tracks.len();
+                                let pick = if n > 1 { rand::random_range(0..n) } else { 0 };
+                                self.acts.push(Act::PlayList(detail.tracks.clone(), pick));
                             }
                         }
                         let label = if self.bulk_total > 0 {
@@ -4243,7 +4544,7 @@ impl App {
                     self.acts.push(Act::TogglePlay);
                 }
                 if action.menu {
-                    self.menu = Some((item.key(), ui.cursor().left_top()));
+                    self.menu = Some((item.key(), action.menu_rect));
                 }
                 if action.play && item.playable() {
                     self.acts.push(Act::PlayList(detail.tracks.clone(), i));
@@ -4253,9 +4554,9 @@ impl App {
                 ui::section_header(ui, &p, "More albums", None);
                 ui.horizontal_wrapped(|ui| {
                     for album in detail.albums.iter().take(8) {
-                        let live = self.is_current(album);
+                        let live = self.playback_for(album);
                         if ui::card(ui, &p, &mut self.art, &self.jobs, album, 180.0, live) {
-                            self.acts.push(Act::Play(album.clone()));
+                            self.card_click(album);
                         }
                     }
                 });
@@ -4265,7 +4566,7 @@ impl App {
     }
 
     fn context_menu(&mut self, ctx: &egui::Context) {
-        let Some((key, pos)) = self.menu.clone() else { return };
+        let Some((key, anchor)) = self.menu.clone() else { return };
         let p = self.palette();
         let item = self
             .store
@@ -4285,18 +4586,42 @@ impl App {
         let saved = item.video_id.as_ref().map(|v| self.offline.contains_key(v)).unwrap_or(false);
         let playlists = self.store.playlists();
         let mut close = false;
-        egui::Area::new(egui::Id::new("ctx-menu"))
-            .fixed_pos(pos)
+        let enter = crate::motion::ramp(ctx, egui::Id::new("ctx-menu-in"), crate::motion::BASE);
+        let placed = menu_anchor(
+            anchor,
+            Vec2::new(MENU_W, (playlists.len().min(4) as f32 + 5.0) * 30.0 + 24.0),
+            ctx.screen_rect(),
+        );
+        let origin = Pos2::new(placed.x, placed.y + 6.0 * (1.0 - enter));
+        let shown = egui::Area::new(egui::Id::new("ctx-menu"))
+            .fixed_pos(origin)
             .order(egui::Order::Foreground)
+            .constrain_to(ctx.screen_rect())
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(p.elev)
-                    .corner_radius(CornerRadius::same(10))
+                    .corner_radius(CornerRadius::same(12))
                     .stroke(Stroke::new(1.0_f32, p.border))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 12],
+                        blur: 30,
+                        spread: 0,
+                        color: Color32::from_black_alpha(120),
+                    })
                     .inner_margin(Margin::symmetric(6, 6))
                     .show(ui, |ui| {
-                        ui.set_min_width(200.0);
-                        let item_button = |ui: &mut egui::Ui, label: &str| ui.add(egui::Button::new(label).frame(false)).clicked();
+                        ui.set_opacity(enter);
+                        ui.set_min_width(MENU_W - 12.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.spacing_mut().button_padding = Vec2::new(10.0, 7.0);
+                        let item_button = |ui: &mut egui::Ui, label: &str| -> bool {
+                            ui.add(
+                                egui::Button::new(RichText::new(label).font(ui::regular(13.0)).color(p.text))
+                                    .frame(false),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        };
                         if item.playable() && item_button(ui, "Play") {
                             self.acts.push(Act::Play(item.clone()));
                             close = true;
@@ -4336,8 +4661,10 @@ impl App {
                         }
                     });
             });
-        let clicked_elsewhere = ctx.input(|i| i.pointer.any_click()) && !ctx.is_pointer_over_area();
-        if close || clicked_elsewhere {
+        // A menu closes on the press that lands anywhere but its own body or
+        // the button that opened it — never on the next row's click-through.
+        let keep = [shown.response.rect, anchor];
+        if close || clicked_outside(ctx, &keep) {
             self.menu = None;
         }
     }
@@ -4381,36 +4708,97 @@ impl App {
         }
     }
 
+    /// "New playlist" sheet. It carries its own dimming veil, so a click
+    /// anywhere outside the card dismisses it without also hitting the row
+    /// underneath.
     fn playlist_dialog(&mut self, ctx: &egui::Context) {
         let Some(item) = self.dialog_playlist.clone() else { return };
         let p = self.palette();
-        let mut open = true;
-        egui::Window::new("New playlist")
-            .id(egui::Id::new("new-playlist"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .frame(Frame::new().fill(p.bg_raise).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(16, 14)))
+        let screen = ctx.screen_rect();
+        let mut close = false;
+        let fade = crate::motion::ramp(ctx, egui::Id::new("playlist-veil"), crate::motion::BASE);
+
+        egui::Area::new(egui::Id::new("playlist-veil"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.dialog_name)
-                        .hint_text("Playlist name")
-                        .desired_width(240.0),
-                );
-                if self.dialog_focus {
-                    edit.request_focus();
-                    self.dialog_focus = false;
-                }
-                ui.add_space(6.0);
-                let enter = edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.button("Create").clicked() || enter {
-                    self.create_playlist(&self.dialog_name.clone(), item);
-                    self.dialog_playlist = None;
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha((150.0 * fade) as u8));
+                if resp.clicked() {
+                    close = true;
                 }
             });
-        if !open {
+
+        egui::Area::new(egui::Id::new("new-playlist"))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_opacity(fade);
+                Frame::new()
+                    .fill(p.elev)
+                    .corner_radius(CornerRadius::same(14))
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 18],
+                        blur: 44,
+                        spread: 0,
+                        color: Color32::from_black_alpha(150),
+                    })
+                    .inner_margin(Margin::symmetric(20, 18))
+                    .show(ui, |ui| {
+                        ui.set_width(320.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(17.0), Sense::hover());
+                            ui::paint_icon(ui.painter(), Icon::Plus, r.center(), 17.0, p.brand);
+                            ui.add_space(2.0);
+                            ui.label(RichText::new("New playlist").font(ui::bold(15.0)).color(p.text));
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(match &item {
+                                Some(t) => format!("Starts with “{}”", t.title()),
+                                None => "Name it, then add tracks from any ••• menu.".to_string(),
+                            })
+                            .font(ui::regular(12.5))
+                            .color(p.text_dim),
+                        );
+                        ui.add_space(12.0);
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.dialog_name)
+                                .hint_text("Playlist name")
+                                .font(ui::regular(14.0))
+                                .margin(Vec2::new(10.0, 8.0))
+                                .desired_width(f32::INFINITY),
+                        );
+                        if self.dialog_focus {
+                            edit.request_focus();
+                            self.dialog_focus = false;
+                        }
+                        let enter = edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let name = self.dialog_name.trim().to_string();
+                                let create = ui::mini_button(ui, &p, "Create", true);
+                                let cancel = ui::mini_button(ui, &p, "Cancel", false);
+                                if (create.clicked() || enter) && !name.is_empty() {
+                                    self.create_playlist(&name, item);
+                                    close = true;
+                                }
+                                if cancel.clicked() || (enter && name.is_empty()) {
+                                    close = true;
+                                }
+                            });
+                        });
+                    });
+            });
+
+        if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.dialog_playlist = None;
+            self.dialog_name.clear();
         }
     }
 
@@ -4418,18 +4806,22 @@ impl App {
         let p = self.palette();
         self.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(5));
         let mut y = -104.0;
-        for toast in self.toasts.iter().rev() {
+        for (i, toast) in self.toasts.iter().rev().enumerate() {
             let age = toast.at.elapsed().as_secs_f32();
-            let t = (age / 0.16).clamp(0.0, 1.0);
-            let ease = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
-            let slide = 10.0 * (1.0 - ease);
-            let alpha = ease;
+            // Enter on a soft spring, leave by fading in the last 300 ms so a
+            // toast never vanishes mid-sentence.
+            let enter = crate::motion::ease_out_quint((age / 0.20).clamp(0.0, 1.0));
+            let leave = ((5.0 - age) / 0.35).clamp(0.0, 1.0);
+            let alpha = enter * crate::motion::ease_out(leave);
+            let slide = 12.0 * (1.0 - enter);
             let (color, icon) = match toast.kind {
                 ToastKind::Ok => (p.text, Some((Icon::HeartFilled, p.brand))),
                 ToastKind::Info => (p.text, Some((Icon::Queue, p.text_dim))),
                 ToastKind::Err => (p.text, Some((Icon::Trash, p.danger))),
             };
-            egui::Area::new(egui::Id::new(format!("toast-{}", toast.at.elapsed().as_millis())))
+            // A stable id per slot: the old elapsed-millis id minted a new area
+            // every frame, which reset its animation and re-laid it out.
+            egui::Area::new(egui::Id::new(("toast", i)))
                 .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, y + slide))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
@@ -4456,9 +4848,6 @@ impl App {
     }
 
     fn hotkeys(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() && !self.lyrics_open {
-            // typing in the search box: leave space alone
-        }
         if ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft)) {
             self.nav_go_back();
         }
@@ -4474,15 +4863,25 @@ impl App {
                 i.key_pressed(egui::Key::L),
             )
         });
+        // Escape always unwinds the topmost layer first: sheet, popover, then
+        // the page. Nothing closes a page while a modal is still up.
         if esc {
-            if self.detail.is_some() {
-                self.nav_go_back();
+            if self.sync_open {
+                self.close_sync();
+            } else if self.dialog_playlist.is_some() {
+                self.dialog_playlist = None;
+            } else if self.theme_open {
+                self.theme_open = false;
+            } else if self.menu_open {
+                self.menu_open = false;
+            } else if self.menu.is_some() {
+                self.menu = None;
             } else if self.lyrics_open {
                 self.lyrics_open = false;
             } else if self.queue_open {
                 self.queue_open = false;
-            } else if self.menu.is_some() {
-                self.menu = None;
+            } else if self.detail.is_some() {
+                self.nav_go_back();
             }
         }
         if ctx.input(|i| i.modifiers.command && (i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::F))) {
@@ -4613,10 +5012,10 @@ impl eframe::App for App {
                 egui::CentralPanel::default()
                     .frame(Frame::new().fill(p.bg_base).inner_margin(Margin { left: 32, right: 32, top: 0, bottom: 0 }))
                     .show(ctx, |ui| {
+                        self.top_bar(ui);
                         if self.detail.is_some() {
                             self.detail_view(ui);
                         } else {
-                            self.top_bar(ui);
                             self.content(ui);
                         }
                     });
@@ -4631,6 +5030,110 @@ impl eframe::App for App {
         for act in std::mem::take(&mut self.acts) {
             self.apply(act);
         }
+    }
+}
+
+#[cfg(test)]
+mod chrome_tests {
+    use super::*;
+    use eframe::egui::pos2;
+
+    fn screen() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))
+    }
+
+    fn size() -> Vec2 {
+        Vec2::new(MENU_W, 240.0)
+    }
+
+    #[test]
+    fn menus_open_below_the_control_by_default() {
+        let control = Rect::from_min_size(pos2(900.0, 300.0), Vec2::new(28.0, 28.0));
+        let at = menu_anchor(control, size(), screen());
+        assert!(at.y >= control.bottom(), "menu must clear the control it belongs to");
+        assert!((at.x + MENU_W - control.right()).abs() < 0.5, "menu should right-align with the button");
+    }
+
+    #[test]
+    fn menus_flip_above_a_control_near_the_bottom() {
+        let control = Rect::from_min_size(pos2(900.0, 740.0), Vec2::new(28.0, 28.0));
+        let at = menu_anchor(control, size(), screen());
+        assert!(at.y + size().y <= control.top(), "menu should open above the control");
+        assert!(at.y >= 8.0);
+    }
+
+    #[test]
+    fn menus_stay_inside_the_window_at_every_corner() {
+        for (ax, ay) in [(0.0, 0.0), (1252.0, 0.0), (0.0, 772.0), (1252.0, 772.0), (640.0, 400.0)] {
+            let control = Rect::from_min_size(pos2(ax, ay), Vec2::new(28.0, 28.0));
+            let at = menu_anchor(control, size(), screen());
+            let placed = Rect::from_min_size(at, size());
+            assert!(placed.left() >= 7.9, "menu clipped left at ({ax},{ay})");
+            assert!(placed.right() <= screen().right() - 7.9, "menu clipped right at ({ax},{ay})");
+            assert!(placed.top() >= 7.9, "menu clipped top at ({ax},{ay})");
+            assert!(placed.bottom() <= screen().bottom() - 7.9, "menu clipped bottom at ({ax},{ay})");
+        }
+    }
+
+    #[test]
+    fn outside_clicks_dismiss_but_inside_and_anchor_presses_do_not() {
+        let popup = Rect::from_min_size(pos2(200.0, 200.0), Vec2::new(210.0, 240.0));
+        let anchor = Rect::from_min_size(pos2(380.0, 170.0), Vec2::new(28.0, 28.0));
+        let keep = [popup, anchor];
+        assert!(inside_any(&keep, pos2(250.0, 260.0)), "a click in the menu keeps it");
+        assert!(inside_any(&keep, pos2(390.0, 180.0)), "the button that opened it keeps it");
+        assert!(!inside_any(&keep, pos2(20.0, 790.0)), "a click elsewhere closes it");
+        assert!(!inside_any(&keep, pos2(700.0, 300.0)));
+    }
+
+    fn press_at(pos: egui::Pos2) -> egui::RawInput {
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::PointerMoved(pos));
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        });
+        input
+    }
+
+    #[test]
+    fn a_real_press_outside_a_popover_dismisses_it() {
+        let ctx = egui::Context::default();
+        let popup = Rect::from_min_size(pos2(200.0, 200.0), Vec2::new(210.0, 240.0));
+        let anchor = Rect::from_min_size(pos2(380.0, 170.0), Vec2::new(28.0, 28.0));
+        let keep = [popup, anchor];
+        ctx.run(press_at(pos2(640.0, 400.0)), |ctx| {
+            assert!(clicked_outside(ctx, &keep), "a press elsewhere must dismiss");
+        });
+        let inside = Rect::from_min_size(pos2(210.0, 210.0), Vec2::new(4.0, 4.0));
+        let keep_inside = [popup, anchor, inside];
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::PointerMoved(pos2(250.0, 260.0)));
+        input.events.push(egui::Event::PointerButton {
+            pos: pos2(250.0, 260.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        });
+        ctx.run(input, |ctx| {
+            assert!(!clicked_outside(ctx, &keep_inside), "a press inside must not dismiss");
+        });
+        let ctx = egui::Context::default();
+        ctx.run(egui::RawInput::default(), |ctx| {
+            assert!(!clicked_outside(ctx, &keep), "no press, no dismissal");
+        });
+    }
+
+    #[test]
+    fn footer_rows_never_survive_a_queued_update_line() {
+        // The update line is placed directly above the sync row; both exist
+        // only when there is something to show.
+        assert_eq!(upd_bottom_from(700.0, 0.0), None);
+        let (top, bottom) = upd_bottom_from(700.0, 30.0).unwrap();
+        assert_eq!((top, bottom), (670.0, 700.0));
     }
 }
 

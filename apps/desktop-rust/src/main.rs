@@ -8,6 +8,7 @@ mod icons;
 mod jobs;
 mod lyrics;
 mod model;
+mod motion;
 mod sidecar;
 mod store;
 mod sync;
