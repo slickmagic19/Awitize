@@ -215,6 +215,11 @@ fn screen_size() -> Option<(f32, f32)> {
     None
 }
 
+/// The lucide name behind an `Icon`, for the painters that draw by name.
+fn icon_name(icon: crate::ui::Icon) -> &'static str {
+    crate::ui::icon_name(icon)
+}
+
 /// The update line's rect, when there is one to show.
 fn upd_bottom_from(top: f32, height: f32) -> Option<(f32, f32)> {
     if height > 0.0 { Some((top - height, top)) } else { None }
@@ -2336,6 +2341,15 @@ impl App {
             return;
         }
         self.last_tick = Instant::now();
+        // The sink is the truth: rows, the player bar and the app flag all read
+        // from it, so a track that pauses itself can never leave a stale icon.
+        if self.resolving.is_none() && self.current.is_some() {
+            let playing = self.audio.available() && !self.audio.is_paused() && self.duration > 0.0;
+            if playing != self.playing {
+                self.playing = playing;
+                ctx.request_repaint();
+            }
+        }
         if self.resolving.is_none() {
             let pos = self.audio.position();
             if pos > 0.0 || !self.audio.is_paused() {
@@ -3062,11 +3076,28 @@ impl App {
                 self.explore = explore;
             } else {
                 self.explore = explore;
-                ui.add_space(20.0);
+                ui.add_space(18.0);
                 ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new("Loading Explore…").color(p.text_dim));
+                    for _ in 0..6 {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(84.0, 34.0), Sense::hover());
+                        ui::shimmer(ui.painter(), r, &p, 9);
+                        ui.add_space(6.0);
+                    }
                 });
+                ui.add_space(18.0);
+                let avail = ui.available_width();
+                let gap = 16.0;
+                let cols = (((avail + gap) / (180.0 + gap)).floor() as usize).max(1);
+                let width = ((avail - gap * cols.saturating_sub(1) as f32) / cols as f32).max(140.0);
+                for _ in 0..2 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for _ in 0..cols {
+                            ui::skeleton_card(ui, &p, width);
+                        }
+                    });
+                    ui.add_space(14.0);
+                }
             }
             ui.add_space(24.0);
         });
@@ -3223,6 +3254,13 @@ impl App {
                 return;
             }
 
+            if self.searching && self.search_items.is_empty() {
+                for _ in 0..7 {
+                    ui::skeleton_row(ui, &p);
+                }
+                return;
+            }
+
             if self.tab == Tab::All {
                 let sections = std::mem::take(&mut self.sections);
                 let order = ["songs", "albums", "videos", "artists"];
@@ -3282,6 +3320,9 @@ impl App {
             if action.like {
                 self.acts.push(Act::Like(item.clone()));
             }
+            if action.toggle {
+                self.acts.push(Act::TogglePlay);
+            }
             if action.menu {
                 self.menu = Some((item.key(), ui.cursor().left_top()));
             }
@@ -3304,14 +3345,8 @@ impl App {
                 ui.ctx().request_repaint();
             } else {
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let more = items.len() - shown;
-                    ui.label(
-                        RichText::new(format!("Loading the next {more}…"))
-                            .font(ui::regular(12.0))
-                            .color(p.text_dim),
-                    );
-                });
+                ui::skeleton_row(ui, &p);
+                ui::skeleton_row(ui, &p);
             }
         }
     }
@@ -3431,60 +3466,158 @@ impl App {
         let current = self.current.clone();
         let cy = full.center().y;
 
-        // Transport is placed by arithmetic, not by nested layouts: every button
-        // shares one baseline, so the row cannot drift by a few pixels.
-        let play = 42.0;
-        let btn = 32.0;
-        let gap = 10.0;
-        let row_w = btn * 4.0 + play + gap * 4.0;
-        let mut x = full.center().x - row_w * 0.5 + btn * 0.5;
+        // Three measured columns: what is playing, the transport with its
+        // timeline, and the output controls. Every position is arithmetic on
+        // `full`, so nothing can drift into anything else.
+        let left_w = (full.width() * 0.27).clamp(240.0, 380.0);
+        let right_w = (full.width() * 0.22).clamp(200.0, 320.0);
+        let centre_left = full.left() + left_w;
+        let centre_right = full.right() - right_w;
+        // The transport is centred on the window, not on the gap between the
+        // side columns, so it reads as the middle of the bar at any width.
+        let centre_x = full.center().x;
+        let centre_w = (2.0 * (centre_x - centre_left)).min(2.0 * (centre_right - centre_x)).max(300.0);
 
-        if ui::transport_button(ui, &p, ui::TransportButton { centre: Pos2::new(x, cy - 1.0), box_size: btn, kind: Icon::Shuffle, size: 17.0, tint: if self.shuffle { p.brand } else { p.text_dim }, salt: "t-shuffle" }) {
+        // ---- left: artwork, titles, like
+        let art_size = 56.0;
+        let art_rect = Rect::from_min_size(
+            Pos2::new(full.left(), cy - art_size * 0.5),
+            Vec2::splat(art_size),
+        );
+        {
+            let mut art_ui = ui.new_child(egui::UiBuilder::new().max_rect(art_rect));
+            ui::art_square(
+                &mut art_ui,
+                &mut self.art,
+                &p,
+                &self.jobs,
+                ui::Artwork {
+                    url: current.as_ref().and_then(|c| c.artwork.as_deref()),
+                    label: current.as_ref().map(|c| c.title()).unwrap_or(""),
+                    size: art_size,
+                    rounding: 8,
+                },
+            );
+        }
+        let text_left = art_rect.right() + 14.0;
+        let text_right = (centre_left - 24.0).max(text_left + 60.0);
+        let chars = ((text_right - text_left) / 6.9).max(6.0) as usize;
+        let title = current
+            .as_ref()
+            .map(|c| c.title().to_string())
+            .unwrap_or_else(|| "Nothing playing".to_string());
+        let sub = current
+            .as_ref()
+            .map(|c| c.artist_line())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Pick a track to start".to_string());
+        let title_color = if current.is_some() { p.text } else { p.text_dim };
+        ui.painter().text(
+            Pos2::new(text_left, cy - 10.0),
+            Align2::LEFT_CENTER,
+            ui::truncate(&title, chars),
+            ui::bold(14.5),
+            title_color,
+        );
+        ui.painter().text(
+            Pos2::new(text_left, cy + 10.0),
+            Align2::LEFT_CENTER,
+            ui::truncate(&sub, chars),
+            ui::regular(12.5),
+            p.text_dim,
+        );
+        if let Some(item) = current.clone() {
+            let liked = item.video_id.as_deref().map(|v| self.store.is_liked(v)).unwrap_or(false);
+            let glyph = if liked { Icon::HeartFilled } else { Icon::Heart };
+            let tint = if liked { p.brand } else { p.text_dim };
+            if ui::transport_button(
+                ui,
+                &p,
+                ui::TransportButton {
+                    centre: Pos2::new(text_right + 18.0, cy),
+                    box_size: 32.0,
+                    kind: glyph,
+                    size: 17.0,
+                    tint,
+                    salt: "t-like",
+                },
+            ) {
+                self.acts.push(Act::Like(item.clone()));
+            }
+        }
+
+        // ---- centre: transport, then the timeline
+        let play = 46.0;
+        let btn = 34.0;
+        let gap = 14.0;
+        let row_w = btn * 4.0 + play + gap * 4.0;
+        let mut x = centre_x - row_w * 0.5 + btn * 0.5;
+        let transport_y = cy - 13.0;
+
+        if ui::transport_button(ui, &p, ui::TransportButton { centre: Pos2::new(x, transport_y), box_size: btn, kind: Icon::Shuffle, size: 17.0, tint: if self.shuffle { p.brand } else { p.text_dim }, salt: "t-shuffle" }) {
             self.shuffle = !self.shuffle;
         }
         x += btn * 0.5 + gap + btn * 0.5;
-        if ui::transport_button(ui, &p, ui::TransportButton { centre: Pos2::new(x, cy - 1.0), box_size: btn, kind: Icon::Prev, size: 20.0, tint: p.text, salt: "t-prev" }) {
+        if ui::transport_button(ui, &p, ui::TransportButton { centre: Pos2::new(x, transport_y), box_size: btn, kind: Icon::Prev, size: 20.0, tint: p.text, salt: "t-prev" }) {
             self.acts.push(Act::Prev);
         }
         x += btn * 0.5 + gap + play * 0.5;
-        let play_rect = Rect::from_center_size(Pos2::new(x, cy - 1.0), Vec2::splat(play));
+        let play_rect = Rect::from_center_size(Pos2::new(x, transport_y), Vec2::splat(play));
         let play_resp = ui.interact(play_rect, ui.id().with("t-play"), Sense::click());
-        let hovered = play_resp.hovered();
-        ui.painter()
-            .circle_filled(play_rect.center(), play * 0.5, if hovered { p.brand_hover } else { p.brand });
-        let glyph = if self.playing { Icon::Pause } else { Icon::Play };
-        let nudge = if self.playing { 0.0 } else { 1.5 };
-        ui::paint_icon(
-            ui.painter(),
-            glyph,
-            Pos2::new(play_rect.center().x + nudge, play_rect.center().y),
-            18.0,
-            Color32::WHITE,
+        let hover_t = ui.ctx().animate_bool_with_time(play_resp.id.with("hov"), play_resp.hovered(), 0.15);
+        let radius = play * 0.5 * (1.0 + 0.05 * hover_t);
+        ui.painter().circle_filled(
+            play_rect.center(),
+            radius,
+            p.brand.lerp_to_gamma(p.brand_hover, hover_t),
         );
-        if hovered {
+        // play and pause cross-fade, so the button morphs instead of blinking
+        let live = ui.ctx().animate_bool_with_time(play_resp.id.with("state"), self.playing, 0.16);
+        if live < 0.999 {
+            ui::paint_icon(
+                ui.painter(),
+                Icon::Play,
+                Pos2::new(play_rect.center().x + 1.5 * (1.0 - live), play_rect.center().y),
+                19.0,
+                Color32::WHITE.gamma_multiply(1.0 - live),
+            );
+        }
+        if live > 0.001 {
+            ui::paint_icon(
+                ui.painter(),
+                Icon::Pause,
+                play_rect.center(),
+                19.0,
+                Color32::WHITE.gamma_multiply(live),
+            );
+        }
+        if play_resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if play_resp.clicked() {
             self.acts.push(Act::TogglePlay);
         }
         x += play * 0.5 + gap + btn * 0.5;
-        if ui::transport_button(ui, &p, ui::TransportButton { centre: Pos2::new(x, cy - 1.0), box_size: btn, kind: Icon::Next, size: 20.0, tint: p.text, salt: "t-next" }) {
+        if ui::transport_button(ui, &p, ui::TransportButton { centre: Pos2::new(x, transport_y), box_size: btn, kind: Icon::Next, size: 20.0, tint: p.text, salt: "t-next" }) {
             self.acts.push(Act::Next);
         }
         x += btn * 0.5 + gap + btn * 0.5;
-        if ui::transport_button(ui, &p, ui::TransportButton { centre: Pos2::new(x, cy - 1.0), box_size: btn, kind: Icon::Repeat, size: 17.0, tint: if self.repeat { p.brand } else { p.text_dim }, salt: "t-repeat" }) {
+        if ui::transport_button(ui, &p, ui::TransportButton { centre: Pos2::new(x, transport_y), box_size: btn, kind: Icon::Repeat, size: 17.0, tint: if self.repeat { p.brand } else { p.text_dim }, salt: "t-repeat" }) {
             self.repeat = !self.repeat;
         }
 
-        // Seek row: elapsed on the left of the bar, remaining on the right.
+        // timeline: rail exactly as wide as the centre column, times outside it
         let total = self
             .duration
             .max(current.as_ref().and_then(|c| c.duration_secs()).unwrap_or(0.0));
         let frac = if total > 0.0 { (self.position / total) as f32 } else { 0.0 };
-        let seek_w = (full.width() * 0.34).clamp(180.0, 480.0);
-        let seek_y = cy + 21.0;
         let shown = self.scrub.unwrap_or(frac);
-        let seek_rect = Rect::from_center_size(Pos2::new(full.center().x, seek_y), Vec2::new(seek_w, 18.0));
+        let time_w = 42.0;
+        let rail_w = (centre_w - time_w * 2.0 - 16.0).clamp(140.0, 560.0);
+        let seek_rect = Rect::from_center_size(
+            Pos2::new(centre_x, cy + 24.0),
+            Vec2::new(rail_w, 16.0),
+        );
         ui.painter().text(
             Pos2::new(seek_rect.left() - 10.0, seek_rect.center().y),
             Align2::RIGHT_CENTER,
@@ -3493,7 +3626,7 @@ impl App {
             p.text_dim,
         );
         let mut seek_ui = ui.new_child(egui::UiBuilder::new().max_rect(seek_rect));
-        let out = ui::slider_track(&mut seek_ui, &p, shown, seek_w, 18.0, true);
+        let out = ui::slider_track(&mut seek_ui, &p, shown, rail_w, 16.0, true);
         if let Some(f) = out.fraction {
             self.scrub = Some(f);
         }
@@ -3512,74 +3645,9 @@ impl App {
             p.text_dim,
         );
 
-        // ---- left: artwork, titles, like
-        let left_x = full.left() + 16.0;
-        let art_rect = Rect::from_min_size(Pos2::new(left_x, cy - 28.0), Vec2::splat(56.0));
-        {
-            let mut art_ui = ui.new_child(egui::UiBuilder::new().max_rect(art_rect));
-            ui::art_square(
-                &mut art_ui,
-                &mut self.art,
-                &p,
-                &self.jobs,
-                ui::Artwork {
-                    url: current.as_ref().and_then(|c| c.artwork.as_deref()),
-                    label: current.as_ref().map(|c| c.title()).unwrap_or(""),
-                    size: 56.0,
-                    rounding: 6,
-                },
-            );
-        }
-        let text_left = art_rect.right() + 12.0;
-        let text_right = (full.left() + full.width() * 0.5 - row_w * 0.5 - 60.0).max(text_left + 90.0);
-        let chars = ((text_right - text_left) / 6.9).max(6.0) as usize;
-        let title = current
-            .as_ref()
-            .map(|c| c.title().to_string())
-            .unwrap_or_else(|| "Nothing playing".to_string());
-        let sub = current
-            .as_ref()
-            .map(|c| c.artist_line())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "—".to_string());
-        ui.painter().text(
-            Pos2::new(text_left, cy - 9.0),
-            Align2::LEFT_CENTER,
-            ui::truncate(&title, chars),
-            ui::bold(14.0),
-            if current.is_some() { p.text } else { p.text_dim },
-        );
-        ui.painter().text(
-            Pos2::new(text_left, cy + 10.0),
-            Align2::LEFT_CENTER,
-            ui::truncate(&sub, chars),
-            ui::regular(12.5),
-            p.text_dim,
-        );
-        if let Some(item) = current.clone() {
-            let liked = item.video_id.as_deref().map(|v| self.store.is_liked(v)).unwrap_or(false);
-            let like_x = text_right + 20.0;
-            let glyph = if liked { Icon::HeartFilled } else { Icon::Heart };
-            let tint = if liked { p.brand } else { p.text_dim };
-            if ui::transport_button(
-                ui,
-                &p,
-                ui::TransportButton {
-                    centre: Pos2::new(like_x, cy),
-                    box_size: 32.0,
-                    kind: glyph,
-                    size: 17.0,
-                    tint,
-                    salt: "t-like",
-                },
-            ) {
-                self.acts.push(Act::Like(item.clone()));
-            }
-        }
-
         // ---- right: volume, queue, lyrics
-        let right_edge = full.right() - 16.0;
-        let muted = self.store.settings.volume <= 0.001;
+        let right_edge = full.right();
+        let muted = self.store.settings.muted || self.store.settings.volume <= 0.001;
         if ui::transport_button(
             ui,
             &p,
@@ -3596,7 +3664,7 @@ impl App {
         }
         let slider_w = 96.0;
         let slider_rect = Rect::from_center_size(
-            Pos2::new(right_edge - 34.0 - slider_w * 0.5, cy),
+            Pos2::new(right_edge - 38.0 - slider_w * 0.5, cy),
             Vec2::new(slider_w, 18.0),
         );
         let mut vol_ui = ui.new_child(egui::UiBuilder::new().max_rect(slider_rect));
@@ -3605,12 +3673,14 @@ impl App {
         if let Some(f) = out.fraction {
             self.acts.push(Act::SetVolume(f));
         }
-        let mut rx = right_edge - 34.0 - slider_w - 30.0;
+        let mut rx = right_edge - 38.0 - slider_w - 26.0;
         if ui::transport_button(ui, &p, ui::TransportButton { centre: Pos2::new(rx, cy), box_size: 34.0, kind: Icon::Queue, size: 17.0, tint: if self.queue_open { p.brand } else { p.text_dim }, salt: "t-queue" }) {
             self.queue_open = !self.queue_open;
         }
         rx -= 36.0;
-        if ui::transport_button(ui, &p, ui::TransportButton { centre: Pos2::new(rx, cy), box_size: 34.0, kind: Icon::Lyrics, size: 17.0, tint: if self.lyrics_open { p.brand } else { p.text_dim }, salt: "t-lyrics" }) {
+        if rx > centre_right + 10.0
+            && ui::transport_button(ui, &p, ui::TransportButton { centre: Pos2::new(rx, cy), box_size: 34.0, kind: Icon::Lyrics, size: 17.0, tint: if self.lyrics_open { p.brand } else { p.text_dim }, salt: "t-lyrics" })
+        {
             self.lyrics_open = !self.lyrics_open;
             if self.lyrics_open && self.lyrics.is_none() {
                 self.request_lyrics();
@@ -3618,97 +3688,139 @@ impl App {
         }
     }
 
-
-    /// The reference's account menu: sync, backend health, cache reset and the
-    /// profile actions, reachable from the sidebar footer.
     fn account_menu(&mut self, ctx: &egui::Context) {
         if !self.menu_open {
             return;
         }
         let p = self.palette();
         let mut close = false;
-        let mut rows: Vec<(Icon, String, u8)> = vec![
-            (Icon::Phone, "Sync with phone".to_string(), 0),
-            (Icon::Refresh, "Check backend".to_string(), 0),
-            (Icon::Trash, "Clear caches".to_string(), 0),
+        let has_photo = self.store.active_profile().map(|p| p.photo.is_some()).unwrap_or(false);
+        let mut rows: Vec<(Icon, String)> = vec![
+            (Icon::Phone, "Sync with phone".to_string()),
+            (Icon::Refresh, "Check backend".to_string()),
+            (Icon::Trash, "Clear caches".to_string()),
         ];
-        let photo = self.store.active_profile().map(|p| p.photo.is_some()).unwrap_or(false);
-        rows.push((Icon::Photo, if photo { "Change profile photo" } else { "Add profile photo" }.to_string(), 1));
-        if photo {
-            rows.push((Icon::Close, "Remove photo".to_string(), 1));
+        let mut profile_rows: Vec<(Icon, String)> = vec![(
+            Icon::Photo,
+            if has_photo { "Change photo" } else { "Add photo" }.to_string(),
+        )];
+        if has_photo {
+            profile_rows.push((Icon::Close, "Remove photo".to_string()));
         }
-        rows.push((Icon::UserRound, "Manage profiles".to_string(), 2));
+        profile_rows.push((Icon::UserRound, "Manage profiles".to_string()));
+
+        let width = 248.0;
+        let row_h = 34.0;
+        let gap = 8.0;
+        let pad = 8.0;
+        let height = pad * 2.0
+            + rows.len() as f32 * row_h
+            + gap
+            + profile_rows.len() as f32 * row_h
+            + (profile_rows.len() as f32 - 1.0) * 2.0;
 
         egui::Area::new(egui::Id::new("account-menu"))
-            .anchor(Align2::LEFT_BOTTOM, Vec2::new(14.0, -(self.footer_h + 4.0)))
+            .anchor(
+                Align2::LEFT_BOTTOM,
+                Vec2::new(12.0, -(self.footer_h + 6.0)),
+            )
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(p.elev)
-                    .corner_radius(CornerRadius::same(12))
+                    .corner_radius(CornerRadius::same(14))
                     .stroke(Stroke::new(1.0_f32, p.border))
-                    .inner_margin(Margin::symmetric(6, 6))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 14],
+                        blur: 36,
+                        spread: 0,
+                        color: Color32::from_black_alpha(140),
+                    })
+                    .inner_margin(Margin::ZERO)
                     .show(ui, |ui| {
-                        ui.set_width(232.0);
-                        let mut last_section = 0;
-                        for (icon, label, section) in rows {
-                            if section != last_section {
-                                last_section = section;
-                                let cut = ui.cursor();
-                                ui.painter().hline(
-                                    cut.left()..=cut.right() + ui.available_width(),
-                                    cut.top() + 3.0,
-                                    Stroke::new(1.0_f32, p.border),
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+                        let painter = ui.painter();
+                        let mut y = rect.top() + pad;
+                        let mut draw_rows = |rows: &[(Icon, String)], y: &mut f32| {
+                            for (icon, label) in rows {
+                                let row = Rect::from_min_size(
+                                    Pos2::new(rect.left() + pad, *y),
+                                    Vec2::new(width - pad * 2.0, row_h),
                                 );
-                                ui.add_space(6.0);
-                            }
-                            let (rect, resp) =
-                                ui.allocate_exact_size(Vec2::new(232.0, 32.0), Sense::click());
-                            if resp.hovered() {
-                                ui.painter().rect_filled(rect, CornerRadius::same(7), p.bg_hover);
-                            }
-                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
-                                Pos2::new(rect.left() + 9.0, rect.top()),
-                                Vec2::new(16.0, 32.0),
-                            )));
-                            ui::icon(&mut child, icon, 15.0, p.text_dim);
-                            ui.painter().text(
-                                Pos2::new(rect.left() + 34.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                &label,
-                                FontId::proportional(13.0),
-                                p.text,
-                            );
-                            if resp.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if resp.clicked() {
-                                close = true;
-                                match label.as_str() {
-                                    "Sync with phone" => {
-                                        self.sync_open = true;
-                                        self.open_sync();
-                                    }
-                                    "Check backend" => self.acts.push(Act::CheckHealth),
-                                    "Clear caches" => self.acts.push(Act::ClearCaches),
-                                    "Remove photo" => {
-                                        if let Some(profile) = self.store.active_profile() {
-                                            let id = profile.id.clone();
-                                            self.store.set_profile_photo(&id, None);
-                                            let _ = self.store.save(&self.dir);
-                                            self.info("Photo removed.");
+                                let resp = ui.interact(
+                                    row,
+                                    egui::Id::new(("menu-row", label)),
+                                    Sense::click(),
+                                );
+                                let lit = ui.ctx().animate_bool_with_time(
+                                    resp.id,
+                                    resp.hovered(),
+                                    0.12,
+                                );
+                                if lit > 0.01 {
+                                    painter.rect_filled(
+                                        row,
+                                        CornerRadius::same(9),
+                                        p.bg_hover.gamma_multiply(lit),
+                                    );
+                                }
+                                crate::icons::paint(
+                                    painter,
+                                    icon_name(*icon),
+                                    Pos2::new(row.left() + 16.0, row.center().y),
+                                    16.0,
+                                    p.text_dim.lerp_to_gamma(p.text, lit),
+                                );
+                                painter.text(
+                                    Pos2::new(row.left() + 38.0, row.center().y),
+                                    Align2::LEFT_CENTER,
+                                    label,
+                                    FontId::proportional(13.0),
+                                    p.text.lerp_to_gamma(Color32::WHITE, lit * 0.15),
+                                );
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    close = true;
+                                    match label.as_str() {
+                                        "Sync with phone" => {
+                                            self.sync_open = true;
+                                            self.open_sync();
                                         }
-                                    }
-                                    "Manage profiles" => self.screen = Screen::Gate,
-                                    _ => {
-                                        if let Some(profile) = self.store.active_profile() {
-                                            let id = profile.id.clone();
-                                            self.pick_photo(id);
+                                        "Check backend" => self.acts.push(Act::CheckHealth),
+                                        "Clear caches" => self.acts.push(Act::ClearCaches),
+                                        "Remove photo" => {
+                                            if let Some(profile) = self.store.active_profile() {
+                                                let id = profile.id.clone();
+                                                self.store.set_profile_photo(&id, None);
+                                                let _ = self.store.save(&self.dir);
+                                                self.info("Photo removed.");
+                                            }
+                                        }
+                                        "Manage profiles" => self.screen = Screen::Gate,
+                                        _ => {
+                                            if let Some(profile) = self.store.active_profile() {
+                                                let id = profile.id.clone();
+                                                self.pick_photo(id);
+                                            }
                                         }
                                     }
                                 }
+                                *y += row_h;
                             }
-                        }
+                        };
+                        draw_rows(&rows, &mut y);
+                        // hairline: drawn to the panel's inner width, never past it
+                        y += gap * 0.5;
+                        ui.painter().hline(
+                            (rect.left() + pad)..=(rect.right() - pad),
+                            y,
+                            Stroke::new(1.0_f32, p.border),
+                        );
+                        y += gap * 0.5;
+                        rows.clear();
+                        draw_rows(&profile_rows, &mut y);
                     });
             });
         if close {
@@ -4126,6 +4238,9 @@ impl App {
                 let action = ui::song_row(ui, &p, &mut self.art, &self.jobs, &item, &state);
                 if action.like {
                     self.acts.push(Act::Like(item.clone()));
+                }
+                if action.toggle {
+                    self.acts.push(Act::TogglePlay);
                 }
                 if action.menu {
                     self.menu = Some((item.key(), ui.cursor().left_top()));

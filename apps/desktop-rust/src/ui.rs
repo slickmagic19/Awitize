@@ -176,7 +176,18 @@ pub fn art_square(ui: &mut Ui, art: &mut Art, palette: &Palette, jobs: &Jobs, sp
     let tex = if visible { art.texture(ui.ctx(), jobs, url) } else { None };
     match tex {
         Some(tex) => {
-            egui::Image::new(&tex).corner_radius(CornerRadius::same(rounding)).paint_at(ui, rect);
+            let appear = ui.ctx().animate_bool_with_time(
+                egui::Id::new("cover-fade").with(ui.id()).with(label),
+                true,
+                0.22,
+            );
+            egui::Image::new(&tex)
+                .corner_radius(CornerRadius::same(rounding))
+                .tint(Color32::WHITE.gamma_multiply(appear))
+                .paint_at(ui, rect);
+            if appear < 1.0 {
+                ui.ctx().request_repaint();
+            }
         }
         None => {
             ui.painter().rect_filled(rect, CornerRadius::same(rounding), palette.art_bg);
@@ -252,6 +263,10 @@ pub enum Icon {
     Photo,
     Pencil,
     Logo,
+}
+
+pub fn icon_name(icon: Icon) -> &'static str {
+    icon.name()
 }
 
 impl Icon {
@@ -397,15 +412,13 @@ pub fn transport_button(ui: &mut Ui, palette: &Palette, spec: TransportButton<'_
 // ---------------------------------------------------------------- widgets
 
 pub fn chip_icon(ui: &mut Ui, palette: &Palette, icon: Icon, text: &str, selected: bool) -> Response {
-    let galley = ui.painter().layout_no_wrap(text.to_string(), regular(13.0), palette.text);
-    let size = Vec2::new(galley.size().x + 56.0, 36.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let width = ui.painter().layout_no_wrap(text.to_string(), regular(13.0), palette.text).size().x + 58.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
+    let lift = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
     let bg = if selected {
         palette.brand
-    } else if resp.hovered() {
-        palette.bg_hover
     } else {
-        palette.bg_raise
+        palette.bg_raise.lerp_to_gamma(palette.bg_hover, lift)
     };
     ui.painter().rect_filled(rect, CornerRadius::same(18), bg);
     if !selected {
@@ -413,9 +426,10 @@ pub fn chip_icon(ui: &mut Ui, palette: &Palette, icon: Icon, text: &str, selecte
         ui.painter().rect_stroke(rect, CornerRadius::same(18), Stroke::new(1.0_f32, stroke), egui::StrokeKind::Inside);
     }
     let ink = if selected { Color32::WHITE } else { palette.text };
-    paint_icon(ui.painter(), icon, Pos2::new(rect.left() + 21.0, rect.center().y), 14.0, ink);
+    paint_icon(ui.painter(), icon, Pos2::new(rect.left() + 22.0, rect.center().y), 14.0, ink);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), regular(13.0), ink);
     ui.painter().galley(
-        Pos2::new(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0),
+        Pos2::new(rect.left() + 34.0, rect.center().y - galley.size().y / 2.0),
         galley,
         ink,
     );
@@ -427,26 +441,22 @@ pub fn chip_icon(ui: &mut Ui, palette: &Palette, icon: Icon, text: &str, selecte
 
 pub fn chip(ui: &mut Ui, palette: &Palette, text: &str, selected: bool) -> Response {
     let font = regular(13.0);
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font, palette.text);
-    let size = Vec2::new(galley.size().x + 28.0, 36.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let width = ui.painter().layout_no_wrap(text.to_string(), font.clone(), palette.text).size().x + 30.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
+    let lift = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
     let bg = if selected {
         palette.brand
-    } else if resp.hovered() {
-        palette.bg_hover
     } else {
-        palette.bg_raise
+        palette.bg_raise.lerp_to_gamma(palette.bg_hover, lift)
     };
     ui.painter().rect_filled(rect, CornerRadius::same(18), bg);
     if !selected {
         let stroke = if resp.hovered() { palette.brand } else { palette.border };
         ui.painter().rect_stroke(rect, CornerRadius::same(18), Stroke::new(1.0_f32, stroke), egui::StrokeKind::Inside);
     }
-    ui.painter().galley(
-        rect.center() - galley.size() / 2.0,
-        galley,
-        if selected { Color32::WHITE } else { palette.text },
-    );
+    let ink = if selected { Color32::WHITE } else { palette.text };
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, ink);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, ink);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -456,18 +466,21 @@ pub fn chip(ui: &mut Ui, palette: &Palette, text: &str, selected: bool) -> Respo
 // Search-result tabs in the Electron shell: 8px radius, white when active.
 pub fn pill(ui: &mut Ui, palette: &Palette, text: &str, selected: bool) -> Response {
     let font = bold(13.5);
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font, palette.text);
-    let size = Vec2::new(galley.size().x + 32.0, 34.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let width = ui.painter().layout_no_wrap(text.to_string(), font.clone(), palette.text).size().x + 34.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
+    let lift = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
     let (bg, fg, border) = if selected {
-        (Color32::WHITE, palette.bg_base, Color32::WHITE)
-    } else if resp.hovered() {
-        (palette.bg_hover, palette.text, palette.border)
+        (palette.brand, Color32::WHITE, palette.brand)
     } else {
-        (palette.bg_raise, palette.text, palette.border)
+        (
+            palette.bg_raise.lerp_to_gamma(palette.bg_hover, lift),
+            palette.text.lerp_to_gamma(Color32::WHITE, lift * 0.2),
+            palette.border,
+        )
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
-    ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+    ui.painter().rect_filled(rect, CornerRadius::same(9), bg);
+    ui.painter().rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, fg);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -543,6 +556,7 @@ pub fn slider_track(
 
 pub struct RowAction {
     pub play: bool,
+    pub toggle: bool,
     pub menu: bool,
     pub like: bool,
 }
@@ -567,7 +581,7 @@ pub fn song_row(
     item: &Item,
     state: &RowState,
 ) -> RowAction {
-    let mut action = RowAction { play: false, menu: false, like: false };
+    let mut action = RowAction { play: false, toggle: false, menu: false, like: false };
     let height = 60.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     // `.aw-row:hover, .aw-row.current { background: var(--aw-bg-raise) }`,
@@ -719,7 +733,11 @@ pub fn song_row(
         );
     }
     if play_hit.clicked() {
-        action.play = true;
+        if state.playing {
+            action.toggle = true;
+        } else {
+            action.play = true;
+        }
     }
     if play_hit.hovered() && state.playing {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -850,6 +868,85 @@ pub fn card(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp.clicked()
+}
+
+/// A soft sweep across a placeholder block, the app's one loading idiom.
+pub fn shimmer(painter: &egui::Painter, rect: Rect, palette: &Palette, rounding: u8) {
+    painter.rect_filled(rect, CornerRadius::same(rounding), palette.art_bg);
+    let t = painter.ctx().input(|i| i.time) as f32;
+    let phase = (t * 0.75).fract();
+    let sweep = rect.left() + rect.width() * (phase * 1.7 - 0.35);
+    let band = Rect::from_min_max(
+        Pos2::new(sweep - rect.width() * 0.22, rect.top()),
+        Pos2::new(sweep + rect.width() * 0.22, rect.bottom()),
+    );
+    let tint = palette.bg_raise.gamma_multiply(0.55);
+    painter.rect_filled(band.intersect(rect), CornerRadius::same(rounding), tint);
+    painter.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+}
+
+/// A card-shaped placeholder for a shelf that has not arrived yet.
+pub fn skeleton_card(ui: &mut Ui, palette: &Palette, width: f32) {
+    let pad = 16.0;
+    let art = width - pad * 2.0;
+    let height = art + pad * 2.0 + 52.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), palette.bg_raise);
+    shimmer(
+        ui.painter(),
+        Rect::from_min_size(Pos2::new(rect.left() + pad, rect.top() + pad), Vec2::splat(art)),
+        palette,
+        6,
+    );
+    shimmer(
+        ui.painter(),
+        Rect::from_min_size(
+            Pos2::new(rect.left() + pad, rect.top() + pad + art + 12.0),
+            Vec2::new(art * 0.7, 12.0),
+        ),
+        palette,
+        4,
+    );
+    shimmer(
+        ui.painter(),
+        Rect::from_min_size(
+            Pos2::new(rect.left() + pad, rect.top() + pad + art + 32.0),
+            Vec2::new(art * 0.45, 10.0),
+        ),
+        palette,
+        4,
+    );
+}
+
+/// A row-shaped placeholder for a list that is still loading.
+pub fn skeleton_row(ui: &mut Ui, palette: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), 60.0),
+        Sense::hover(),
+    );
+    let art = Rect::from_min_size(
+        Pos2::new(rect.left() + 10.0, rect.center().y - 22.0),
+        Vec2::splat(44.0),
+    );
+    shimmer(ui.painter(), art, palette, 5);
+    shimmer(
+        ui.painter(),
+        Rect::from_min_size(
+            Pos2::new(art.right() + 12.0, rect.center().y - 14.0),
+            Vec2::new((rect.width() * 0.28).min(320.0), 12.0),
+        ),
+        palette,
+        4,
+    );
+    shimmer(
+        ui.painter(),
+        Rect::from_min_size(
+            Pos2::new(art.right() + 12.0, rect.center().y + 4.0),
+            Vec2::new((rect.width() * 0.18).min(200.0), 10.0),
+        ),
+        palette,
+        4,
+    );
 }
 
 /// The reference's `.aw-eq`: three bars bouncing while a track plays.
