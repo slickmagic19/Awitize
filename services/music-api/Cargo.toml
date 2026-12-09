@@ -1,0 +1,34 @@
+[package]
+name = "music-api"
+version = "0.1.0"
+edition = "2021"
+description = "Awitize music-api — YouTube Music metadata + ad-free audio stream resolver"
+authors = ["slickmagic19"]
+license = "MIT"
+
+[lib]
+name = "music_api"
+path = "src/lib.rs"
+
+[[bin]]
+name = "music-api"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "fs", "io-util", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+url = "2"
+futures-util = "0.3"
+tower-http = { version = "0.6", features = ["cors"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

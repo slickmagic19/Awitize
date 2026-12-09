@@ -675,7 +675,7 @@ export default function App() {
       if ((e as Error).name === 'AbortError' || my !== reqId.current) return;
       setSearchFailed(true);
       const msg = e instanceof Error ? e.message : 'Search failed.';
-      setBanner(msg.includes('Failed to fetch') ? 'Backend offline — start services/music-api (python main.py).' : msg);
+      setBanner(msg.includes('Failed to fetch') ? 'Backend offline — start services/music-api (cargo run --release).' : msg);
     } finally {
       if (my === reqId.current) setSearching(false);
     }

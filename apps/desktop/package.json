@@ -1,15 +1,15 @@
 {
   "name": "awitize-desktop",
   "private": true,
-  "version": "0.3.0",
-  "description": "Awitize — ad-free YouTube Music desktop player with synced lyrics.",
+  "version": "0.3.1",
+  "description": "Awitize \u2014 ad-free YouTube Music desktop player with synced lyrics.",
   "author": "slickmagic19",
   "main": "electron/main.js",
   "scripts": {
     "dev": "vite",
     "check": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
-    "dist:portable": "node ../../scripts/fetch-python.js && npm run build && electron-builder --win portable",
+    "dist:portable": "node ../../scripts/build-api.js && npm run build && electron-builder --win portable",
     "electron:dev": "electron ."
   },
   "devDependencies": {
@@ -36,13 +36,8 @@
     ],
     "extraResources": [
       {
-        "from": "../../services/music-api",
-        "to": "music-api",
-        "filter": [
-          "main.py",
-          "requirements.txt",
-          "vendor/**"
-        ]
+        "from": "../../services/music-api/target/release/music-api.exe",
+        "to": "music-api/music-api.exe"
       }
     ],
     "win": {

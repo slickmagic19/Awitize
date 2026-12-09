@@ -12,20 +12,19 @@ const API_HEALTH_URL = 'http://127.0.0.1:8765/health';
 const DEV_URL = process.env.AWITIZE_DEV_URL || 'http://127.0.0.1:5173';
 
 function resolveApi() {
-  const apiDir = app.isPackaged
-    ? path.join(process.resourcesPath, 'music-api')
-    : path.join(__dirname, '..', '..', '..', 'services', 'music-api');
-  const candidates = [
-    path.join(apiDir, 'vendor', 'python', 'python.exe'), // portable build
-    path.join(apiDir, '.venv', 'Scripts', 'python.exe'), // dev venv
-  ];
-  let python = 'python';
-  for (const c of candidates) {
-    try {
-      if (fs.existsSync(c)) { python = c; break; }
-    } catch { /* keep looking */ }
+  if (app.isPackaged) {
+    const dir = path.join(process.resourcesPath, 'music-api');
+    return { apiDir: dir, bin: path.join(dir, 'music-api.exe') };
   }
-  return { apiDir, python };
+  const apiDir = path.join(__dirname, '..', '..', '..', 'services', 'music-api');
+  const candidates = [
+    path.join(apiDir, 'target', 'release', 'music-api.exe'),
+    path.join(apiDir, 'target', 'debug', 'music-api.exe'),
+  ];
+  const bin = candidates.find((c) => {
+    try { return fs.existsSync(c); } catch { return false; }
+  }) || candidates[0];
+  return { apiDir, bin };
 }
 
 async function startApi() {
@@ -33,11 +32,15 @@ async function startApi() {
     const res = await fetch(API_HEALTH_URL, { signal: AbortSignal.timeout(1500) });
     if (res.ok) return;
   } catch { /* not running yet */ }
-  const { apiDir, python } = resolveApi();
-  apiProc = spawn(python, ['main.py'], {
+  const { apiDir, bin } = resolveApi();
+  if (!fs.existsSync(bin)) {
+    console.error('[awitize] music-api binary missing:', bin, '— run `npm run build:api`');
+    return;
+  }
+  apiProc = spawn(bin, [], {
     cwd: apiDir,
     windowsHide: true,
-    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1', AWITIZE_DATA_DIR: app.getPath('userData') },
+    env: { ...process.env, AWITIZE_DATA_DIR: app.getPath('userData') },
   });
   apiProc.stdout?.on('data', (d) => console.log('[api]', String(d).slice(0, 200)));
   apiProc.stderr?.on('data', (d) => console.log('[api:err]', String(d).slice(0, 200)));

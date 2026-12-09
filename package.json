@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "npm --workspace apps/desktop run dev",
     "build": "npm --workspace apps/desktop run build",
-    "fetch:python": "node scripts/fetch-python.js",
+    "build:api": "node scripts/build-api.js",
     "dist:portable": "npm --workspace apps/desktop run dist:portable"
   }
 }

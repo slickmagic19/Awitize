@@ -1,13 +1,8 @@
 # dependencies
 node_modules/
 
-# python
-.venv/
-__pycache__/
-*.pyc
-oauth.json
-browser.json
-services/music-api/vendor/
+# rust
+services/music-api/target/
 services/music-api/offline/
 
 # builds
