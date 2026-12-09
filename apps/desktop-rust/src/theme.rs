@@ -1,0 +1,219 @@
+// Brand tokens ported 1:1 from apps/desktop/src/tokens.css — every surface
+// colour lives here so a palette swap repaints the whole app.
+
+use eframe::egui::{self, Color32};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThemeId {
+    Awitize,
+    Spotify,
+    Youtube,
+    Soundcloud,
+}
+
+impl ThemeId {
+    pub const ALL: [ThemeId; 4] = [Self::Awitize, Self::Spotify, Self::Youtube, Self::Soundcloud];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Awitize => "awitize",
+            Self::Spotify => "spotify",
+            Self::Youtube => "youtube",
+            Self::Soundcloud => "soundcloud",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Awitize => "Awitize",
+            Self::Spotify => "Spotify",
+            Self::Youtube => "YouTube",
+            Self::Soundcloud => "SoundCloud",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "spotify" => Self::Spotify,
+            "youtube" => Self::Youtube,
+            "soundcloud" => Self::Soundcloud,
+            _ => Self::Awitize,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    pub bg_base: Color32,
+    pub bg_raise: Color32,
+    pub bg_hover: Color32,
+    pub bg_panel: Color32,
+    pub elev: Color32,
+    pub art_bg: Color32,
+    pub brand: Color32,
+    pub brand_hover: Color32,
+    pub text: Color32,
+    pub text_dim: Color32,
+    pub danger: Color32,
+    pub border: Color32,
+    pub track: Color32,
+}
+
+const fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+pub fn palette(id: ThemeId) -> Palette {
+    match id {
+        ThemeId::Awitize => Palette {
+            bg_base: rgb(0x0B1020),
+            bg_raise: rgb(0x121A30),
+            bg_hover: rgb(0x1A2440),
+            bg_panel: rgb(0x0D1428),
+            elev: rgb(0x16203A),
+            art_bg: rgb(0x0E1530),
+            brand: rgb(0x2E7CF6),
+            brand_hover: rgb(0x4B93FF),
+            text: rgb(0xF2F5FF),
+            text_dim: rgb(0x9AA6C4),
+            danger: rgb(0xF62E5C),
+            border: Color32::from_rgba_unmultiplied(148, 175, 255, 30),
+            track: rgb(0x26314F),
+        },
+        ThemeId::Spotify => Palette {
+            bg_base: rgb(0x121212),
+            bg_raise: rgb(0x181818),
+            bg_hover: rgb(0x282828),
+            bg_panel: rgb(0x181818),
+            elev: rgb(0x2A2A2A),
+            art_bg: rgb(0x0A0A0A),
+            brand: rgb(0x1DB954),
+            brand_hover: rgb(0x1ED760),
+            text: rgb(0xFFFFFF),
+            text_dim: rgb(0xA7A7A7),
+            danger: rgb(0xFF4D5E),
+            border: Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+            track: rgb(0x4D4D4D),
+        },
+        ThemeId::Youtube => Palette {
+            bg_base: rgb(0x0F0F0F),
+            bg_raise: rgb(0x1C1C1C),
+            bg_hover: rgb(0x2E2E2E),
+            bg_panel: rgb(0x171717),
+            elev: rgb(0x282828),
+            art_bg: rgb(0x111111),
+            brand: rgb(0xFF0033),
+            brand_hover: rgb(0xFF3D63),
+            text: rgb(0xF1F1F1),
+            text_dim: rgb(0xAAAAAA),
+            danger: rgb(0xFF6060),
+            border: Color32::from_rgba_unmultiplied(255, 255, 255, 38),
+            track: rgb(0x3F3F3F),
+        },
+        ThemeId::Soundcloud => Palette {
+            bg_base: rgb(0x131317),
+            bg_raise: rgb(0x1D1D22),
+            bg_hover: rgb(0x27272E),
+            bg_panel: rgb(0x17171C),
+            elev: rgb(0x24242B),
+            art_bg: rgb(0x101014),
+            brand: rgb(0xFF5500),
+            brand_hover: rgb(0xFF7A2E),
+            text: rgb(0xFFFFFF),
+            text_dim: rgb(0xA5A5AF),
+            danger: rgb(0xFF4D4D),
+            border: Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+            track: rgb(0x3A3A42),
+        },
+    }
+}
+
+pub fn apply(ctx: &egui::Context, id: ThemeId) {
+    let p = palette(id);
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = p.bg_base;
+    visuals.window_fill = p.bg_raise;
+    visuals.extreme_bg_color = p.bg_panel;
+    visuals.faint_bg_color = p.bg_raise;
+    visuals.override_text_color = Some(p.text);
+    visuals.widgets.noninteractive.bg_fill = p.bg_raise;
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, p.text_dim);
+    visuals.widgets.inactive.bg_fill = p.bg_raise;
+    visuals.widgets.inactive.weak_bg_fill = p.bg_raise;
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+    visuals.widgets.hovered.bg_fill = p.bg_hover;
+    visuals.widgets.hovered.weak_bg_fill = p.bg_hover;
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+    visuals.widgets.active.bg_fill = p.elev;
+    visuals.widgets.active.weak_bg_fill = p.elev;
+    visuals.selection.bg_fill = p.brand.linear_multiply(0.45);
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, p.brand_hover);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, p.border);
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+    visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+    style.spacing.button_padding = egui::vec2(12.0, 8.0);
+    style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
+    style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
+    style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(8);
+    ctx.set_style(style);
+}
+
+// Segoe UI keeps the app looking native on Windows; falls back to egui's
+// bundled faces when the system font is unavailable.
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut loaded = false;
+    for (name, path) in [
+        ("segoe", "C:/Windows/Fonts/segoeui.ttf"),
+        ("segoe-semibold", "C:/Windows/Fonts/seguisb.ttf"),
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(name.to_string(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, name.to_string());
+            loaded = true;
+        }
+    }
+    if loaded {
+        ctx.set_fonts(fonts);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn themes_cycle_and_round_trip() {
+        let mut t = ThemeId::Awitize;
+        for _ in 0..4 {
+            t = t.next();
+        }
+        assert_eq!(t, ThemeId::Awitize);
+        for id in ThemeId::ALL {
+            assert_eq!(ThemeId::from_key(id.key()), id);
+        }
+    }
+
+    #[test]
+    fn brand_colours_match_tokens() {
+        assert_eq!(palette(ThemeId::Awitize).brand, Color32::from_rgb(0x2E, 0x7C, 0xF6));
+        assert_eq!(palette(ThemeId::Spotify).brand, Color32::from_rgb(0x1D, 0xB9, 0x54));
+        assert_eq!(palette(ThemeId::Youtube).brand, Color32::from_rgb(0xFF, 0x00, 0x33));
+        assert_eq!(palette(ThemeId::Soundcloud).brand, Color32::from_rgb(0xFF, 0x55, 0x00));
+    }
+}
