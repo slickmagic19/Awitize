@@ -315,6 +315,19 @@ struct Toast {
     at: Instant,
 }
 
+/// A row inside a track's overflow menu. Kept separate from `Act` because
+/// choosing one is a UI decision that may not map to a single action.
+#[derive(Clone)]
+enum MenuAct {
+    Play,
+    Like,
+    Save,
+    Unsave,
+    Lyrics,
+    AddTo(String),
+    NewPlaylist,
+}
+
 enum Act {
     Play(Item),
     PlayList(Vec<Item>, usize),
@@ -3797,11 +3810,28 @@ impl App {
             let liked = item.video_id.as_deref().map(|v| self.store.is_liked(v)).unwrap_or(false);
             let glyph = if liked { Icon::HeartFilled } else { Icon::Heart };
             let tint = if liked { p.brand } else { p.text_dim };
+            // The like button belongs to the text block, so it follows the
+            // title's real width instead of floating at the column's edge: with
+            // a short title it sits right after the artist line, with a long
+            // one it stops at the column boundary.
+            let title_w = ui
+                .painter()
+                .layout_no_wrap(ui::truncate(&title, chars), ui::bold(14.5), p.text)
+                .size()
+                .x;
+            let sub_w = ui
+                .painter()
+                .layout_no_wrap(ui::truncate(&sub, chars), ui::regular(12.5), p.text_dim)
+                .size()
+                .x;
+            let like_x = (text_left + title_w.max(sub_w) + 20.0)
+                .min(centre_left - 24.0)
+                .max(text_left + 40.0);
             if ui::transport_button(
                 ui,
                 &p,
                 ui::TransportButton {
-                    centre: Pos2::new(text_right + 18.0, cy),
+                    centre: Pos2::new(like_x, cy),
                     box_size: 32.0,
                     kind: glyph,
                     size: 17.0,
@@ -4621,14 +4651,45 @@ impl App {
         let liked = item.video_id.as_deref().map(|v| self.store.is_liked(v)).unwrap_or(false);
         let saved = item.video_id.as_ref().map(|v| self.offline.contains_key(v)).unwrap_or(false);
         let playlists = self.store.playlists();
-        let mut close = false;
+
+        // Every entry is a fixed-height row with an icon and a label, the way
+        // the account menu is built, so the menu has one rhythm instead of
+        // stacked buttons of three different heights.
+        let mut entries: Vec<(Icon, String, MenuAct)> = Vec::new();
+        if item.playable() {
+            entries.push((Icon::Play, "Play".to_string(), MenuAct::Play));
+            entries.push((
+                if liked { Icon::HeartFilled } else { Icon::Heart },
+                if liked { "Remove from Liked" } else { "Like" }.to_string(),
+                MenuAct::Like,
+            ));
+            entries.push((
+                Icon::Download,
+                if saved { "Remove download" } else { "Save offline" }.to_string(),
+                if saved { MenuAct::Unsave } else { MenuAct::Save },
+            ));
+            entries.push((Icon::Lyrics, "Lyrics".to_string(), MenuAct::Lyrics));
+        }
+        let separator_at = if entries.is_empty() { None } else { Some(entries.len()) };
+        for pl in playlists.iter().take(4) {
+            entries.push((
+                Icon::Plus,
+                format!("Add to {}", ui::truncate(&pl.name, 16)),
+                MenuAct::AddTo(pl.id.clone()),
+            ));
+        }
+        entries.push((Icon::Plus, "New playlist…".to_string(), MenuAct::NewPlaylist));
+
+        const ROW_H: f32 = 32.0;
+        const PAD: f32 = 6.0;
+        const SEP_H: f32 = 9.0;
+        let height = PAD * 2.0
+            + entries.len() as f32 * ROW_H
+            + if separator_at.is_some() { SEP_H } else { 0.0 };
         let enter = crate::motion::ramp(ctx, egui::Id::new("ctx-menu-in"), crate::motion::BASE);
-        let placed = menu_anchor(
-            anchor,
-            Vec2::new(MENU_W, (playlists.len().min(4) as f32 + 5.0) * 30.0 + 24.0),
-            ctx.screen_rect(),
-        );
+        let placed = menu_anchor(anchor, Vec2::new(MENU_W, height), ctx.screen_rect());
         let origin = Pos2::new(placed.x, placed.y + 6.0 * (1.0 - enter));
+        let mut chosen: Option<MenuAct> = None;
         let shown = egui::Area::new(egui::Id::new("ctx-menu"))
             .fixed_pos(origin)
             .order(egui::Order::Foreground)
@@ -4644,63 +4705,87 @@ impl App {
                         spread: 0,
                         color: Color32::from_black_alpha(120),
                     })
-                    .inner_margin(Margin::symmetric(6, 6))
+                    .inner_margin(Margin::same(PAD as i8))
                     .show(ui, |ui| {
                         ui.set_opacity(enter);
-                        ui.set_min_width(MENU_W - 12.0);
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.spacing_mut().button_padding = Vec2::new(10.0, 7.0);
-                        let item_button = |ui: &mut egui::Ui, label: &str| -> bool {
-                            ui.add(
-                                egui::Button::new(RichText::new(label).font(ui::regular(13.0)).color(p.text))
-                                    .frame(false),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        };
-                        if item.playable() && item_button(ui, "Play") {
-                            self.acts.push(Act::Play(item.clone()));
-                            close = true;
-                        }
-                        if item.playable() && item_button(ui, if liked { "Remove from Liked" } else { "Like" }) {
-                            self.acts.push(Act::Like(item.clone()));
-                            close = true;
-                        }
-                        if item.playable() && item_button(ui, if saved { "Remove download" } else { "Save offline" }) {
-                            if let Some(vid) = item.video_id.clone() {
-                                if saved {
-                                    self.acts.push(Act::Unsave(vid));
-                                } else {
-                                    self.acts.push(Act::Save(item.clone()));
-                                }
+                        let (rect, _) = ui.allocate_exact_size(
+                            Vec2::new(MENU_W - PAD * 2.0, height - PAD * 2.0),
+                            Sense::hover(),
+                        );
+                        let painter = ui.painter();
+                        let mut y = rect.top();
+                        for (i, (icon, label, act)) in entries.iter().enumerate() {
+                            if separator_at == Some(i) {
+                                painter.hline(
+                                    (rect.left() + 6.0)..=(rect.right() - 6.0),
+                                    y + SEP_H * 0.5,
+                                    Stroke::new(1.0_f32, p.border),
+                                );
+                                y += SEP_H;
                             }
-                            close = true;
-                        }
-                        if item.playable() && item_button(ui, "Lyrics") {
-                            self.lyrics_open = true;
-                            if self.lyrics.is_none() {
-                                self.request_lyrics();
+                            let row = Rect::from_min_size(
+                                Pos2::new(rect.left(), y),
+                                Vec2::new(rect.width(), ROW_H),
+                            );
+                            let resp = ui.interact(
+                                row,
+                                egui::Id::new(("ctx-row", label)),
+                                Sense::click(),
+                            );
+                            let lit = crate::motion::follow(ui.ctx(), resp.id, resp.hovered(), crate::motion::FAST);
+                            if lit > 0.01 {
+                                painter.rect_filled(
+                                    row.shrink2(Vec2::new(2.0, 1.0)),
+                                    CornerRadius::same(8),
+                                    p.bg_hover.gamma_multiply(lit),
+                                );
                             }
-                            close = true;
-                        }
-                        ui.separator();
-                        for pl in playlists.iter().take(4) {
-                            let label = format!("Add to {}", ui::truncate(&pl.name, 18));
-                            if item_button(ui, &label) {
-                                self.acts.push(Act::AddToPlaylist(pl.id.clone(), item.clone()));
-                                close = true;
+                            ui::paint_icon(
+                                painter,
+                                *icon,
+                                Pos2::new(row.left() + 16.0, row.center().y),
+                                15.0,
+                                p.text_dim.lerp_to_gamma(p.text, lit),
+                            );
+                            painter.text(
+                                Pos2::new(row.left() + 37.0, row.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                ui::regular(13.0),
+                                p.text.lerp_to_gamma(Color32::WHITE, lit * 0.12),
+                            );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
-                        }
-                        if item_button(ui, "New playlist…") {
-                            self.acts.push(Act::NewPlaylist(Some(item.clone())));
-                            close = true;
+                            if resp.clicked() {
+                                chosen = Some(act.clone());
+                            }
+                            y += ROW_H;
                         }
                     });
             });
-        // A menu closes on the press that lands anywhere but its own body or
-        // the button that opened it — never on the next row's click-through.
         let keep = [shown.response.rect, anchor];
-        if close || clicked_outside(ctx, &keep) {
+        if let Some(act) = chosen {
+            match act {
+                MenuAct::Play => self.acts.push(Act::Play(item.clone())),
+                MenuAct::Like => self.acts.push(Act::Like(item.clone())),
+                MenuAct::Save => self.acts.push(Act::Save(item.clone())),
+                MenuAct::Unsave => {
+                    if let Some(vid) = item.video_id.clone() {
+                        self.acts.push(Act::Unsave(vid));
+                    }
+                }
+                MenuAct::Lyrics => {
+                    self.lyrics_open = true;
+                    if self.lyrics.is_none() {
+                        self.request_lyrics();
+                    }
+                }
+                MenuAct::AddTo(id) => self.acts.push(Act::AddToPlaylist(id, item.clone())),
+                MenuAct::NewPlaylist => self.acts.push(Act::NewPlaylist(Some(item.clone()))),
+            }
+            self.menu = None;
+        } else if clicked_outside(ctx, &keep) {
             self.menu = None;
         }
     }

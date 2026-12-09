@@ -894,7 +894,12 @@ pub fn song_row(
         17.0,
         palette.text_dim.gamma_multiply(alpha),
     );
-    action.menu_rect = more_rect;
+    // The menu hangs from the bottom edge of the row (right-aligned with the
+    // button), so it opens clear of the row it belongs to.
+    action.menu_rect = Rect::from_min_max(
+        Pos2::new(more_rect.left(), more_rect.top()),
+        Pos2::new(more_rect.right(), rect.bottom()),
+    );
     if more_hit.clicked() {
         action.menu = true;
     }
