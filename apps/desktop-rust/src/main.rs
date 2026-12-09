@@ -4,7 +4,7 @@
 mod api;
 mod app;
 mod audio;
-mod glyphs;
+mod icons;
 mod jobs;
 mod lyrics;
 mod model;

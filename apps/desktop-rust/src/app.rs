@@ -215,6 +215,11 @@ fn screen_size() -> Option<(f32, f32)> {
     None
 }
 
+/// The update line's rect, when there is one to show.
+fn upd_bottom_from(top: f32, height: f32) -> Option<(f32, f32)> {
+    if height > 0.0 { Some((top - height, top)) } else { None }
+}
+
 struct Audit {
     stage: u8,
     started: Instant,
@@ -355,6 +360,7 @@ pub struct App {
     menu_open: bool,
     max_start: Instant,
     max_step: u8,
+    footer_h: f32,
     online: bool,
     last_probe: Instant,
 
@@ -446,6 +452,7 @@ impl App {
             menu_open: false,
             max_start: Instant::now(),
             max_step: 0,
+            footer_h: 100.0,
             online: true,
             last_probe: Instant::now(),
             toasts: Vec::new(),
@@ -696,6 +703,13 @@ impl App {
     }
 
     // ------------------------------------------------------------ playback
+
+    fn is_current(&self, item: &Item) -> bool {
+        match (&self.current, &item.video_id) {
+            (Some(current), Some(vid)) => current.video_id.as_deref() == Some(vid.as_str()),
+            _ => false,
+        }
+    }
 
     fn play_list(&mut self, items: Vec<Item>, idx: usize) {
         let items: Vec<Item> = items.into_iter().filter(|i| i.playable()).collect();
@@ -953,7 +967,17 @@ impl App {
                     self.resolving = None;
                     self.resolving_since = None;
                     match result {
-                        Ok((stream, bytes)) => match self.audio.load(bytes) {
+                        Ok((stream, bytes)) => {
+                            if std::env::var("AWITIZE_MEM").is_ok() {
+                                eprintln!(
+                                    "awitize-mem: audio {} MB, art {:.1} MB / {} covers, offline {}",
+                                    bytes.len() / (1024 * 1024),
+                                    self.art.stats().1,
+                                    self.art.stats().0,
+                                    self.offline.len()
+                                );
+                            }
+                            match self.audio.load(bytes) {
                             Ok(dur) => {
                                 let fallback = self
                                     .current
@@ -977,7 +1001,8 @@ impl App {
                                 self.playing = false;
                                 self.err(e);
                             }
-                        },
+                            }
+                        }
                         Err(e) => {
                             self.playing = false;
                             self.err(e);
@@ -1548,7 +1573,8 @@ impl App {
                     }
                     let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::splat(96.0));
                     ui.painter().rect_filled(rect, CornerRadius::same(8), p.bg_raise);
-                    let n = crate::glyphs::draw_weighted(ui.painter(), name, rect.center(), 48.0, p.text, 2.0);
+                    let n = crate::icons::texture(ui.ctx(), name).map(|t| t.size()[0]).unwrap_or(0);
+                    crate::icons::paint(ui.painter(), name, rect.center(), 48.0, p.text);
                     if log_on {
                         log.push_str(&format!("{name}:{n}
 "));
@@ -2534,14 +2560,7 @@ impl App {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
             ui.painter().circle_filled(rect.center(), 16.0, p.brand);
-            crate::glyphs::draw_weighted(
-                ui.painter(),
-                "audio-lines",
-                rect.center(),
-                18.0,
-                Color32::WHITE,
-                2.5,
-            );
+            crate::icons::paint(ui.painter(), "audio-lines#2.5", rect.center(), 18.0, Color32::WHITE);
             ui.add_space(10.0);
             ui.label(RichText::new("Awitize").font(ui::bold(20.0)).color(p.text));
         });
@@ -2597,7 +2616,8 @@ impl App {
 
         let playlists = self.store.playlists();
         let panel = ui.max_rect();
-        let footer_h = 58.0 + 46.0 + if self.upd.label().is_some() { 28.0 } else { 0.0 };
+        let footer_h = 8.0 + 34.0 + 8.0 + if self.upd.label().is_some() { 30.0 } else { 0.0 } + 40.0;
+        self.footer_h = footer_h;
         let list_h = (panel.bottom() - footer_h - ui.cursor().top()).max(80.0);
         ScrollArea::vertical().max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
             if playlists.is_empty() {
@@ -2631,144 +2651,194 @@ impl App {
             }
         });
 
-        // profile footer, pinned to the panel bottom so it can never overlap the player bar
-        let foot = Rect::from_min_max(
-            Pos2::new(panel.left(), panel.bottom() - footer_h),
-            Pos2::new(panel.right(), panel.bottom()),
+        // Profile footer. Every row is placed from measured pixels rather than
+        // stacked by a layout, so the sync button, the update line, the theme
+        // chip and the profile can never creep into each other.
+        let upd_label = self.upd.label();
+        let upd_h = if upd_label.is_some() { 30.0 } else { 0.0 };
+        let footer_h = 8.0 + 34.0 + 8.0 + upd_h + 40.0;
+        self.footer_h = footer_h;
+
+        let inner_left = panel.left() + 10.0;
+        let inner_right = panel.right() - 10.0;
+        let bottom = panel.bottom() - 8.0;
+
+        let profile_row = Rect::from_min_max(
+            Pos2::new(inner_left, bottom - 34.0),
+            Pos2::new(inner_right, bottom),
         );
-        let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(foot));
-        let ui = &mut fui;
-        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                if let Some(profile) = self.store.active_profile().cloned() {
-                    let color = Color32::from_rgb(profile.color[0], profile.color[1], profile.color[2]);
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                    let photo = profile.photo.as_ref().map(|f| self.dir.join("photos").join(f));
-                    match self.art.local(ui.ctx(), &self.jobs, photo.as_deref()) {
-                        Some(tex) => {
-                            egui::Image::new(&tex)
-                                .corner_radius(CornerRadius::same(15))
-                                .paint_at(ui, rect);
-                        }
-                        None => {
-                            ui.painter().circle_filled(rect.center(), 15.0, color);
-                            ui.painter().text(
-                                rect.center(),
-                                Align2::CENTER_CENTER,
-                                profile.name.chars().next().unwrap_or('?').to_uppercase().to_string(),
-                                FontId::proportional(13.0),
-                                Color32::WHITE,
-                            );
-                        }
-                    }
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(ui::truncate(&profile.name, 16)).size(13.0).color(p.text));
-                        ui.label(RichText::new("Switch profile").size(11.0).color(p.text_dim));
-                    });
-                    let resp = ui.interact(
-                        Rect::from_min_size(ui.cursor().min, Vec2::new(180.0, 34.0)),
-                        egui::Id::new("profile-switch"),
-                        Sense::click(),
+        let sync_bottom = profile_row.top() - 8.0;
+        let sync_row = Rect::from_min_max(
+            Pos2::new(inner_left, sync_bottom - 40.0),
+            Pos2::new(inner_right, sync_bottom),
+        );
+        let update_row = (upd_bottom_from(sync_row.top(), upd_h)).map(|(t, b)| {
+            Rect::from_min_max(Pos2::new(inner_left, t), Pos2::new(inner_right, b))
+        });
+
+        let painter = ui.painter().clone();
+
+        if let Some(profile) = self.store.active_profile().cloned() {
+            let color = Color32::from_rgb(profile.color[0], profile.color[1], profile.color[2]);
+            let chip = Rect::from_min_max(
+                Pos2::new(profile_row.left(), profile_row.top()),
+                Pos2::new((profile_row.left() + 190.0).min(profile_row.right()), profile_row.bottom()),
+            );
+            let resp = ui.interact(chip, egui::Id::new("profile-chip"), Sense::click());
+            if resp.hovered() {
+                painter.rect_filled(chip.expand2(Vec2::new(2.0, 2.0)), CornerRadius::same(9), p.bg_raise);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let face = Rect::from_center_size(
+                Pos2::new(chip.left() + 15.0, chip.center().y),
+                Vec2::splat(30.0),
+            );
+            let photo = profile.photo.as_ref().map(|f| self.dir.join("photos").join(f));
+            match self.art.local(ui.ctx(), &self.jobs, photo.as_deref()) {
+                Some(tex) => {
+                    egui::Image::new(&tex)
+                        .corner_radius(CornerRadius::same(15))
+                        .paint_at(ui, face);
+                }
+                None => {
+                    painter.circle_filled(face.center(), 15.0, color);
+                    painter.text(
+                        face.center(),
+                        Align2::CENTER_CENTER,
+                        profile.name.chars().next().unwrap_or('?').to_uppercase().to_string(),
+                        FontId::proportional(13.0),
+                        Color32::WHITE,
                     );
-                    if resp.clicked() {
-                        self.screen = Screen::Gate;
-                    }
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(6.0);
-                    let label = self.theme.label();
-                    let swatch = self.palette().brand;
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(96.0, 26.0), Sense::click());
-                    let bg = if resp.hovered() { p.bg_hover } else { Color32::TRANSPARENT };
-                    ui.painter().rect_filled(rect, CornerRadius::same(13), bg);
-                    ui.painter().circle_filled(Pos2::new(rect.left() + 13.0, rect.center().y), 6.0, swatch);
-                    ui.painter().text(
-                        Pos2::new(rect.left() + 26.0, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        ui::truncate(label, 9),
-                        FontId::proportional(11.5),
-                        p.text_dim,
-                    );
-                    if resp.clicked() {
-                        self.theme_open = !self.theme_open;
-                    }
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if ui::icon_button(ui, &p, Icon::Dots, 16.0, p.text_dim).clicked() {
-                        self.menu_open = !self.menu_open;
-                    }
-                });
-            });
-            if let Some(label) = self.upd.label() {
-                let actionable = self.upd.actionable();
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width() - 24.0, 24.0), Sense::click());
-                let tint = if self.upd.error.is_some() { p.danger } else { p.brand_hover };
-                ui.painter().circle_filled(Pos2::new(rect.left() + 8.0, rect.center().y), 3.0, tint);
-                ui.painter().text(
-                    Pos2::new(rect.left() + 18.0, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    ui::truncate(&label, 30),
-                    FontId::proportional(11.5),
-                    if actionable { p.text } else { p.text_dim },
-                );
-                if actionable && resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if resp.hovered() {
-                    if let Some(info) = &self.upd.info {
-                        if !info.notes.is_empty() {
-                            let notes = info.notes.clone();
-                            resp.clone().on_hover_text(notes);
-                        }
-                    }
-                }
-                if actionable && resp.clicked() {
-                    if self.upd.ready.is_some() {
-                        self.apply_update();
-                    } else if self.upd.error.is_some() {
-                        self.upd.error = None;
-                        self.download_update();
-                    } else {
-                        self.download_update();
+            }
+            painter.text(
+                Pos2::new(face.right() + 10.0, chip.center().y - 8.0),
+                Align2::LEFT_CENTER,
+                ui::truncate(&profile.name, 15),
+                FontId::proportional(13.0),
+                p.text,
+            );
+            painter.text(
+                Pos2::new(face.right() + 10.0, chip.center().y + 8.0),
+                Align2::LEFT_CENTER,
+                "Switch profile",
+                FontId::proportional(11.0),
+                p.text_dim,
+            );
+            if resp.clicked() {
+                self.screen = Screen::Gate;
+            }
+        }
+
+        // theme chip and the menu button sit on the same line, right aligned
+        let menu_box = Rect::from_center_size(
+            Pos2::new(profile_row.right() - 16.0, profile_row.center().y),
+            Vec2::splat(32.0),
+        );
+        let theme_box = Rect::from_min_size(
+            Pos2::new(menu_box.left() - 104.0, profile_row.center().y - 13.0),
+            Vec2::new(96.0, 26.0),
+        );
+        let theme_resp = ui.interact(theme_box, egui::Id::new("theme-chip"), Sense::click());
+        let bg = if theme_resp.hovered() { p.bg_hover } else { Color32::TRANSPARENT };
+        painter.rect_filled(theme_box, CornerRadius::same(13), bg);
+        painter.circle_filled(Pos2::new(theme_box.left() + 13.0, theme_box.center().y), 6.0, p.brand);
+        painter.text(
+            Pos2::new(theme_box.left() + 26.0, theme_box.center().y),
+            Align2::LEFT_CENTER,
+            ui::truncate(self.theme.label(), 9),
+            FontId::proportional(11.5),
+            p.text_dim,
+        );
+        if theme_resp.clicked() {
+            self.theme_open = !self.theme_open;
+            self.menu_open = false;
+        }
+        if theme_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let menu_resp = ui.interact(menu_box, egui::Id::new("account-menu-btn"), Sense::click());
+        let t = ui.ctx().animate_bool_with_time(menu_resp.id, menu_resp.hovered() || self.menu_open, 0.15);
+        crate::icons::paint(
+            &painter,
+            "ellipsis",
+            menu_box.center(),
+            16.0,
+            p.text_dim.lerp_to_gamma(p.text, t),
+        );
+        if menu_resp.clicked() {
+            self.menu_open = !self.menu_open;
+            self.theme_open = false;
+        }
+        if menu_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        if let (Some(label), Some(row)) = (upd_label, update_row) {
+            let actionable = self.upd.actionable();
+            let resp = ui.interact(row, egui::Id::new("update-row"), Sense::click());
+            let tint = if self.upd.error.is_some() { p.danger } else { p.brand_hover };
+            painter.circle_filled(Pos2::new(row.left() + 8.0, row.center().y), 3.0, tint);
+            painter.text(
+                Pos2::new(row.left() + 18.0, row.center().y),
+                Align2::LEFT_CENTER,
+                ui::truncate(&label, 30),
+                FontId::proportional(11.5),
+                if actionable { p.text } else { p.text_dim },
+            );
+            if actionable && resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.hovered() {
+                if let Some(info) = &self.upd.info {
+                    if !info.notes.is_empty() {
+                        resp.clone().on_hover_text(info.notes.clone());
                     }
                 }
             }
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width() - 14.0, 36.0), Sense::click());
-                let hovered = resp.hovered();
-                ui.painter().rect_filled(rect, CornerRadius::same(10), if hovered { p.bg_hover } else { Color32::TRANSPARENT });
-                ui.painter().rect_stroke(
-                    rect,
-                    CornerRadius::same(10),
-                    Stroke::new(1.0_f32, if hovered { p.brand } else { p.border }),
-                    egui::StrokeKind::Middle,
-                );
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
-                    Pos2::new(rect.left() + 12.0, rect.top()),
-                    Vec2::new(20.0, 36.0),
-                )));
-                ui::icon(&mut child, Icon::Phone, 16.0, p.brand);
-                ui.painter().text(
-                    Pos2::new(rect.left() + 40.0, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    "Sync with phone",
-                    FontId::proportional(13.0),
-                    if hovered { p.text } else { p.text_dim },
-                );
-                if hovered {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            if actionable && resp.clicked() {
+                if self.upd.ready.is_some() {
+                    self.apply_update();
+                } else if self.upd.error.is_some() {
+                    self.upd.error = None;
+                    self.download_update();
+                } else {
+                    self.download_update();
                 }
-                if resp.clicked() {
-                    self.sync_open = true;
-                    self.open_sync();
-                }
-            });
-            ui.add_space(8.0);
-        });
+            }
+        }
+
+        let sync_resp = ui.interact(sync_row, egui::Id::new("sync-phone"), Sense::click());
+        let hovered = sync_resp.hovered();
+        painter.rect_filled(sync_row, CornerRadius::same(10), if hovered { p.bg_hover } else { Color32::TRANSPARENT });
+        painter.rect_stroke(
+            sync_row,
+            CornerRadius::same(10),
+            Stroke::new(1.0_f32, if hovered { p.brand } else { p.border }),
+            egui::StrokeKind::Middle,
+        );
+        crate::icons::paint(
+            &painter,
+            "smartphone",
+            Pos2::new(sync_row.left() + 22.0, sync_row.center().y),
+            16.0,
+            p.brand,
+        );
+        painter.text(
+            Pos2::new(sync_row.left() + 40.0, sync_row.center().y),
+            Align2::LEFT_CENTER,
+            "Sync with phone",
+            FontId::proportional(13.0),
+            if hovered { p.text } else { p.text_dim },
+        );
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if sync_resp.clicked() {
+            self.sync_open = true;
+            self.open_sync();
+        }
+        ui.add_space(footer_h);
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -2945,8 +3015,14 @@ impl App {
         let p = self.palette();
         self.ensure_explore();
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add_space(6.0);
+            ui.add_space(14.0);
             ui.label(RichText::new("Explore").font(ui::bold(30.0)).color(p.text));
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("New releases, trending and moods")
+                    .size(13.0)
+                    .color(p.text_dim),
+            );
             ui.add_space(4.0);
             let explore = self.explore.take();
             if let Some(ex) = &explore {
@@ -2963,10 +3039,26 @@ impl App {
                         }
                     });
                 }
-                self.shelf(ui, "New releases", "Albums out now", &ex.new_releases, false);
-                self.shelf(ui, "Trending", "Charting on YouTube Music", &ex.trending, false);
-                self.shelf(ui, "New videos", "Latest music videos", &ex.new_videos, false);
-                self.shelf(ui, "Chart artists", "Artists climbing the charts", &ex.chart_artists, false);
+                // The reference lays Explore out as a wrapping grid of 180 px
+                // cards under `.aw-sec-row` headings, the way YouTube Music
+                // does, rather than as horizontal rails.
+                let mut picks: Vec<Item> = Vec::new();
+                for item in ex.trending.iter().chain(ex.new_releases.iter()) {
+                    if let Some(vid) = &item.video_id {
+                        if picks.iter().any(|p| p.video_id.as_deref() == Some(vid.as_str())) {
+                            continue;
+                        }
+                    }
+                    picks.push(item.clone());
+                    if picks.len() >= 12 {
+                        break;
+                    }
+                }
+                self.grid_section(ui, "Quick picks", "Fresh mix from your plays and likes", &picks);
+                self.grid_section(ui, "New albums & singles", "Albums out now", &ex.new_releases);
+                self.grid_section(ui, "Top songs", "Charting on YouTube Music", &ex.trending);
+                self.grid_section(ui, "Top artists", "Artists climbing the charts", &ex.chart_artists);
+                self.grid_section(ui, "New music videos", "Latest music videos", &ex.new_videos);
                 self.explore = explore;
             } else {
                 self.explore = explore;
@@ -2988,6 +3080,22 @@ impl App {
         }
     }
 
+    /// One Explore block: the reference's `.aw-sec-row` heading over `.aw-grid`.
+    fn grid_section(&mut self, ui: &mut egui::Ui, title: &str, subtitle: &str, items: &[Item]) {
+        if items.is_empty() {
+            return;
+        }
+        let p = self.palette();
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).font(ui::bold(20.0)).color(p.text));
+            ui.add_space(10.0);
+            ui.label(RichText::new(subtitle).size(12.5).color(p.text_dim));
+        });
+        ui.add_space(10.0);
+        self.card_grid(ui, items);
+    }
+
     fn card_grid(&mut self, ui: &mut egui::Ui, items: &[Item]) {
         if items.is_empty() {
             return;
@@ -3002,7 +3110,8 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for item in chunk {
-                    if ui::card(ui, &p, &mut self.art, &self.jobs, item, width) {
+                    let live = self.is_current(item);
+                    if ui::card(ui, &p, &mut self.art, &self.jobs, item, width, live) {
                         picked = Some(item.clone());
                     }
                 }
@@ -3035,7 +3144,8 @@ impl App {
             ui.spacing_mut().item_spacing.x = gap;
             ui.horizontal(|ui| {
                 for item in items.iter().take(24) {
-                    if ui::card(ui, &p, &mut self.art, &self.jobs, item, 180.0) {
+                    let live = self.is_current(item);
+                    if ui::card(ui, &p, &mut self.art, &self.jobs, item, 180.0, live) {
                         self.card_click(item);
                     }
                 }
@@ -3156,11 +3266,21 @@ impl App {
                 .unwrap_or(false);
             let liked = item.video_id.as_deref().map(|v| self.store.is_liked(v)).unwrap_or(false);
             let saved = item.video_id.as_ref().and_then(|v| self.offline.get(v).copied());
-            let state = RowState { playing, liked, saved, index: None };
+            let state = RowState {
+                playing,
+                paused: playing && !self.playing,
+                resolving: playing && self.resolving.is_some(),
+                liked,
+                saved,
+                index: None,
+            };
             let action = ui::song_row(ui, &p, &mut self.art, &self.jobs, item, &state);
             if idx == 0 {
                 let r = ui.min_rect();
                 self.row_rect = Some([r.left(), r.bottom() - 62.0, r.width(), 62.0]);
+            }
+            if action.like {
+                self.acts.push(Act::Like(item.clone()));
             }
             if action.menu {
                 self.menu = Some((item.key(), ui.cursor().left_top()));
@@ -3520,7 +3640,7 @@ impl App {
         rows.push((Icon::UserRound, "Manage profiles".to_string(), 2));
 
         egui::Area::new(egui::Id::new("account-menu"))
-            .anchor(Align2::LEFT_BOTTOM, Vec2::new(14.0, -84.0))
+            .anchor(Align2::LEFT_BOTTOM, Vec2::new(14.0, -(self.footer_h + 4.0)))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 Frame::new()
@@ -3603,7 +3723,7 @@ impl App {
         let p = self.palette();
         let mut close = false;
         egui::Area::new(egui::Id::new("theme-picker"))
-            .anchor(Align2::LEFT_BOTTOM, Vec2::new(14.0, -134.0))
+            .anchor(Align2::LEFT_BOTTOM, Vec2::new(14.0, -(self.footer_h + 54.0)))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 Frame::new()
@@ -3995,8 +4115,18 @@ impl App {
                 let playing = self.current.as_ref().map(|c| c.video_id == item.video_id && item.video_id.is_some()).unwrap_or(false);
                 let liked = item.video_id.as_deref().map(|v| self.store.is_liked(v)).unwrap_or(false);
                 let saved = item.video_id.as_ref().and_then(|v| self.offline.get(v).copied());
-                let state = RowState { playing, liked, saved, index: Some(i) };
+                let state = RowState {
+                    playing,
+                    paused: playing && !self.playing,
+                    resolving: playing && self.resolving.is_some(),
+                    liked,
+                    saved,
+                    index: Some(i),
+                };
                 let action = ui::song_row(ui, &p, &mut self.art, &self.jobs, &item, &state);
+                if action.like {
+                    self.acts.push(Act::Like(item.clone()));
+                }
                 if action.menu {
                     self.menu = Some((item.key(), ui.cursor().left_top()));
                 }
@@ -4008,7 +4138,8 @@ impl App {
                 ui::section_header(ui, &p, "More albums", None);
                 ui.horizontal_wrapped(|ui| {
                     for album in detail.albums.iter().take(8) {
-                        if ui::card(ui, &p, &mut self.art, &self.jobs, album, 180.0) {
+                        let live = self.is_current(album);
+                        if ui::card(ui, &p, &mut self.art, &self.jobs, album, 180.0, live) {
                             self.acts.push(Act::Play(album.clone()));
                         }
                     }

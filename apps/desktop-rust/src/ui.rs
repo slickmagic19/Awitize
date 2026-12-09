@@ -30,8 +30,8 @@ pub fn bold(size: f32) -> FontId {
 /// ~380 px), so textures are capped and the cache is a bounded LRU: browsing
 /// shelves used to keep every cover ever seen resident as a full-size RGBA
 /// texture, which is what made the app's working set climb without limit.
-const ART_PX: u32 = 384;
-const ART_CACHE: usize = 64;
+const ART_PX: u32 = 224;
+const ART_CACHE: usize = 24;
 
 pub fn http() -> &'static reqwest::blocking::Client {
     static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
@@ -59,7 +59,10 @@ impl Art {
         if let Some(hit) = self.textures.get(url) {
             return hit.clone();
         }
-        if !self.pending.contains(url) {
+        // Cap downloads in flight: a grid of fifty covers otherwise decodes
+        // fifty full-size images at once, which is what put the peak footprint
+        // an order of magnitude above the covers actually kept on screen.
+        if !self.pending.contains(url) && self.pending.len() < 4 {
             self.pending.insert(url.to_string());
             let url_owned = url.to_string();
             let ctx = ctx.clone();
@@ -261,7 +264,8 @@ impl Icon {
             Icon::Pause => "pause",
             Icon::Prev => "skip-back",
             Icon::Next => "skip-forward",
-            Icon::Heart | Icon::HeartFilled => "heart",
+            Icon::Heart => "heart",
+            Icon::HeartFilled => "heart-fill",
             Icon::Download => "download",
             Icon::Dots => "ellipsis",
             Icon::Search => "search",
@@ -298,23 +302,7 @@ impl Icon {
 }
 
 pub fn paint_icon(painter: &egui::Painter, kind: Icon, centre: Pos2, size: f32, color: Color32) {
-    if kind == Icon::HeartFilled {
-        // lucide's heart filled solid, as the reference CSS does for a like
-        let r = size / 24.0;
-        painter.circle_filled(Pos2::new(centre.x - 3.9 * r, centre.y - 3.4 * r), 5.4 * r, color);
-        painter.circle_filled(Pos2::new(centre.x + 3.9 * r, centre.y - 3.4 * r), 5.4 * r, color);
-        painter.add(egui::Shape::convex_polygon(
-            vec![
-                Pos2::new(centre.x - 8.6 * r, centre.y - 2.6 * r),
-                Pos2::new(centre.x + 8.6 * r, centre.y - 2.6 * r),
-                Pos2::new(centre.x, centre.y + 8.6 * r),
-            ],
-            color,
-            Stroke::NONE,
-        ));
-        return;
-    }
-    crate::glyphs::draw(painter, kind.name(), centre, size, color);
+    crate::icons::paint(painter, kind.name(), centre, size, color);
 }
 
 pub fn icon(ui: &mut Ui, kind: Icon, size: f32, color: Color32) -> Response {
@@ -556,10 +544,16 @@ pub fn slider_track(
 pub struct RowAction {
     pub play: bool,
     pub menu: bool,
+    pub like: bool,
 }
 
 pub struct RowState {
+    /// This row is the track loaded in the player.
     pub playing: bool,
+    /// ...and playback is paused, so the control offers resume.
+    pub paused: bool,
+    /// The stream is still resolving, so the control shows a spinner.
+    pub resolving: bool,
     pub liked: bool,
     pub saved: Option<u64>,
     pub index: Option<usize>,
@@ -573,12 +567,18 @@ pub fn song_row(
     item: &Item,
     state: &RowState,
 ) -> RowAction {
-    let mut action = RowAction { play: false, menu: false };
+    let mut action = RowAction { play: false, menu: false, like: false };
     let height = 60.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
-    // `.aw-row:hover, .aw-row.current { background: var(--aw-bg-raise) }`
-    if state.playing || resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), palette.bg_raise);
+    // `.aw-row:hover, .aw-row.current { background: var(--aw-bg-raise) }`,
+    // faded in over the reference's 0.15 s instead of snapping on.
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || state.playing, 0.15);
+    if lit > 0.01 {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(RADIUS),
+            palette.bg_raise.gamma_multiply(lit),
+        );
     }
     let mut left = rect.left() + 10.0;
     if let Some(idx) = state.index {
@@ -635,64 +635,117 @@ pub fn song_row(
         palette.text_dim,
     );
 
-    // Right edge: time always, replaced by the menu affordance on hover so the
-    // column never leaves a hole and the badge stays aligned with it.
+    // Right cluster, as the reference's `.aw-row` has it: duration, like,
+    // play/pause (which becomes the bouncing equaliser while this track plays)
+    // and more — always present, brighter while the row is hovered.
+    let reveal = ui.ctx().animate_bool_with_time(resp.id.with("reveal"), resp.hovered(), 0.15);
+    let idle = 0.55;
+    let alpha = idle + (1.0 - idle) * reveal;
+    let right_pad = rect.right() - 10.0;
+    let more_center = Pos2::new(right_pad - 15.0, rect.center().y);
+    let play_center = Pos2::new(more_center.x - 30.0, rect.center().y);
+    let like_center = Pos2::new(play_center.x - 30.0, rect.center().y);
     let dur = item.duration_label();
-    if !resp.hovered() && !dur.is_empty() {
+    if !dur.is_empty() {
         ui.painter().text(
-            Pos2::new(right_pad, rect.center().y),
+            Pos2::new(like_center.x - 22.0, rect.center().y),
             Align2::RIGHT_CENTER,
             dur,
             regular(12.5),
-            palette.text_dim,
+            palette.text_dim.gamma_multiply(alpha),
         );
     }
-    let badge_at = Pos2::new(right_pad - 46.0, rect.center().y);
     if state.saved.is_some() {
-        let r = Rect::from_center_size(badge_at, Vec2::splat(20.0));
-        paint_icon(ui.painter(), Icon::Download, r.center(), 15.0, palette.brand);
-    } else if state.liked && !resp.hovered() {
-        let r = Rect::from_center_size(badge_at, Vec2::splat(20.0));
-        paint_icon(ui.painter(), Icon::HeartFilled, r.center(), 15.0, palette.brand);
+        paint_icon(
+            ui.painter(),
+            Icon::Download,
+            Pos2::new(like_center.x - 30.0, rect.center().y),
+            15.0,
+            palette.brand,
+        );
     }
-    let reveal = ui.ctx().animate_bool_with_time(resp.id.with("reveal"), resp.hovered(), 0.15);
-    if reveal > 0.01 {
-        let r = Rect::from_center_size(Pos2::new(right_pad - 6.0, rect.center().y), Vec2::splat(30.0));
-        let hit = ui.interact(r, ui.id().with(("row-menu", rect.top() as i32)), Sense::click());
+
+    let like_rect = Rect::from_center_size(like_center, Vec2::splat(28.0));
+    let like_hit = ui.interact(like_rect, ui.id().with(("row-like", rect.top() as i32)), Sense::click());
+    if like_hit.hovered() {
+        ui.painter().circle_filled(like_center, 13.0, palette.bg_hover);
+    }
+    paint_icon(
+        ui.painter(),
+        if state.liked { Icon::HeartFilled } else { Icon::Heart },
+        like_center,
+        15.0,
+        if state.liked { palette.brand } else { palette.text_dim.gamma_multiply(alpha) },
+    );
+    if like_hit.clicked() {
+        action.like = true;
+    }
+
+    let play_rect = Rect::from_center_size(play_center, Vec2::splat(28.0));
+    let play_hit = ui.interact(play_rect, ui.id().with(("row-play", rect.top() as i32)), Sense::click());
+    if play_hit.hovered() {
+        ui.painter().circle_filled(play_center, 13.0, palette.bg_hover);
+    }
+    if state.resolving {
+        ui.put(
+            Rect::from_center_size(play_center, Vec2::splat(15.0)),
+            egui::Spinner::new().size(14.0).color(palette.brand),
+        );
+    } else if state.playing {
+        // the equaliser doubles as the pause control, exactly like `.aw-eq`
+        eq_bars(
+            ui.painter(),
+            Pos2::new(play_center.x, play_center.y + 1.0),
+            13.0,
+            palette.brand,
+            !state.paused,
+        );
+        if state.paused {
+            ui.painter().text(
+                Pos2::new(play_center.x, play_center.y + 10.0),
+                Align2::CENTER_CENTER,
+                "❙❙",
+                regular(6.0),
+                palette.brand,
+            );
+        }
+    } else {
+        paint_icon(
+            ui.painter(),
+            Icon::Play,
+            play_center,
+            16.0,
+            palette.text_dim.gamma_multiply(alpha),
+        );
+    }
+    if play_hit.clicked() {
+        action.play = true;
+    }
+    if play_hit.hovered() && state.playing {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let more_rect = Rect::from_center_size(more_center, Vec2::splat(28.0));
+    let more_hit = ui.interact(more_rect, ui.id().with(("row-menu", rect.top() as i32)), Sense::click());
+    if more_hit.hovered() {
+        ui.painter().circle_filled(more_center, 13.0, palette.bg_hover);
+    }
+    paint_icon(
+        ui.painter(),
+        Icon::Dots,
+        more_center,
+        17.0,
+        palette.text_dim.gamma_multiply(alpha),
+    );
+    if more_hit.clicked() {
+        action.menu = true;
+    }
+    for hit in [like_hit, play_hit, more_hit] {
         if hit.hovered() {
-            ui.painter().circle_filled(r.center(), 15.0, palette.bg_hover);
-        }
-        paint_icon(
-            ui.painter(),
-            Icon::Dots,
-            r.center(),
-            18.0,
-            palette.text_dim.gamma_multiply(reveal),
-        );
-        if hit.clicked() {
-            action.menu = true;
-        }
-        let pr = Rect::from_center_size(art_rect.center(), Vec2::splat(art_size));
-        ui.painter().rect_filled(
-            pr,
-            CornerRadius::same(5),
-            Color32::from_black_alpha((130.0 * reveal) as u8),
-        );
-        let glyph = if state.playing { Icon::Pause } else { Icon::Play };
-        paint_icon(
-            ui.painter(),
-            glyph,
-            pr.center(),
-            20.0,
-            Color32::WHITE.gamma_multiply(reveal),
-        );
-        if ui
-            .interact(pr, ui.id().with(("row-play", rect.top() as i32)), Sense::click())
-            .clicked()
-        {
-            action.play = true;
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
     }
+
     if resp.clicked() {
         action.play = true;
     }
@@ -709,6 +762,7 @@ pub fn card(
     jobs: &Jobs,
     item: &Item,
     width: f32,
+    playing: bool,
 ) -> bool {
     let pad = 16.0;
     let art_size = width - pad * 2.0;
@@ -756,14 +810,44 @@ pub fn card(
         regular(13.0),
         palette.text_dim,
     );
+    let lift = ui.ctx().animate_bool_with_time(resp.id.with("fab"), resp.hovered() || playing, 0.15);
+    if lift > 0.01 {
+        let radius = 22.0 * (0.82 + 0.18 * lift);
+        let fab = Rect::from_center_size(
+            Pos2::new(art_rect.right() - 28.0, art_rect.bottom() - 30.0 + 10.0 * (1.0 - lift)),
+            Vec2::splat(radius * 2.0),
+        );
+        ui.painter()
+            .circle_filled(fab.center(), radius, palette.brand.gamma_multiply(lift));
+        if playing {
+            eq_bars(
+                ui.painter(),
+                Pos2::new(fab.center().x, fab.center().y + 1.0),
+                13.0,
+                Color32::WHITE.gamma_multiply(lift),
+                true,
+            );
+        } else {
+            paint_icon(
+                ui.painter(),
+                Icon::Play,
+                fab.center(),
+                20.0,
+                Color32::WHITE.gamma_multiply(lift),
+            );
+        }
+    }
+    if playing {
+        eq_bars(
+            ui.painter(),
+            Pos2::new(rect.left() + pad + 7.0, art_rect.bottom() + 21.0),
+            11.0,
+            palette.brand,
+            true,
+        );
+    }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        let fab = Rect::from_center_size(
-            Pos2::new(art_rect.right() - 28.0, art_rect.bottom() - 30.0),
-            Vec2::splat(44.0),
-        );
-        ui.painter().circle_filled(fab.center(), 22.0, palette.brand);
-        paint_icon(ui.painter(), Icon::Play, fab.center(), 20.0, Color32::WHITE);
     }
     resp.clicked()
 }
