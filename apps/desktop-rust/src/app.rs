@@ -31,6 +31,22 @@ fn qr_matrix(text: &str) -> Option<Vec<Vec<bool>>> {
     Some(rows)
 }
 
+fn ui_probe(ctx: &egui::Context, rect: Rect, p: &crate::theme::Palette) {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("probe")));
+    let stroke = Stroke::new(3.0_f32, p.text);
+    let c = rect.center();
+    painter.line_segment([Pos2::new(c.x - 40.0, c.y - 40.0), Pos2::new(c.x + 40.0, c.y - 20.0)], stroke);
+    painter.add(egui::Shape::line(
+        vec![
+            Pos2::new(c.x - 40.0, c.y - 10.0),
+            Pos2::new(c.x + 20.0, c.y),
+            Pos2::new(c.x - 40.0, c.y + 10.0),
+        ],
+        stroke,
+    ));
+    painter.circle_filled(Pos2::new(c.x + 30.0, c.y + 30.0), 10.0, p.text);
+}
+
 /// Long lists materialise a page at a time as you scroll, the way the rails do.
 const LIST_PAGE: usize = 40;
 
@@ -302,6 +318,8 @@ pub struct App {
     upd: UpdateState,
     upd_checked: bool,
     maximise_pending: bool,
+    frames: u32,
+    scrub: Option<f32>,
 
     acts: Vec<Act>,
     last_tick: Instant,
@@ -383,6 +401,8 @@ impl App {
             upd: UpdateState::default(),
             upd_checked: false,
             maximise_pending: true,
+            frames: 0,
+            scrub: None,
             acts: Vec::new(),
             last_tick: Instant::now(),
             smoke: std::env::var("AWITIZE_SMOKE").ok().map(|_| Smoke::default()),
@@ -1133,16 +1153,17 @@ impl App {
         let p = self.palette();
         let screen = ctx.screen_rect();
         let mut close = false;
+
+        // `.aw-sync-back`: veil over everything, panel centred in it.
         egui::Area::new(egui::Id::new("sync-veil"))
             .fixed_pos(screen.min)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(190));
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(184));
                 if resp.clicked() {
                     close = true;
                 }
-                resp.on_hover_cursor(egui::CursorIcon::Default);
             });
 
         egui::Area::new(egui::Id::new("sync-panel"))
@@ -1153,16 +1174,25 @@ impl App {
                     .fill(p.elev)
                     .corner_radius(CornerRadius::same(14))
                     .stroke(Stroke::new(1.0_f32, p.border))
-                    .inner_margin(Margin::symmetric(18, 18))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 18],
+                        blur: 48,
+                        spread: 0,
+                        color: Color32::from_black_alpha(150),
+                    })
+                    .inner_margin(Margin::same(18))
                     .show(ui, |ui| {
-                        ui.set_width(380.0);
+                        ui.set_width(344.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
+
+                        // ---- head
                         ui.horizontal(|ui| {
-                            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                            let mut icon_ui = ui.new_child(egui::UiBuilder::new().max_rect(icon_rect));
-                            ui::icon(&mut icon_ui, Icon::Phone, 17.0, p.brand);
+                            ui.spacing_mut().item_spacing.x = 9.0;
+                            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                            ui::paint_icon(ui.painter(), Icon::Phone, icon_rect.center(), 17.0, p.brand);
                             ui.label(RichText::new("Sync with phone").font(ui::bold(15.0)).color(p.text));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui::icon_button(ui, &p, Icon::Close, 15.0, p.text_dim).clicked() {
+                                if ui::icon_button(ui, &p, Icon::Close, 17.0, p.text_dim).clicked() {
                                     close = true;
                                 }
                             });
@@ -1170,38 +1200,60 @@ impl App {
 
                         match self.sync_phase {
                             SyncPhase::Starting => {
-                                ui.add_space(10.0);
+                                ui.add_space(14.0);
                                 ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(RichText::new("Preparing pairing…").size(13.0).color(p.text_dim));
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                    ui.put(r, egui::Spinner::new().size(15.0).color(p.brand));
+                                    ui.label(RichText::new("Preparing pairing…").font(ui::regular(13.0)).color(p.text_dim));
                                 });
                             }
                             SyncPhase::Error => {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(&self.sync_err).size(13.0).color(p.danger));
-                                ui.add_space(4.0);
-                                let retry = ui::mini_button(ui, &p, "Try again", true).clicked();
-                                if retry {
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                    ui::paint_icon(ui.painter(), Icon::Alert, r.center(), 16.0, p.danger);
+                                    let width = ui.available_width();
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(width, 0.0),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(if self.sync_err.is_empty() {
+                                                    "Pairing failed.".to_string()
+                                                } else {
+                                                    self.sync_err.clone()
+                                                })
+                                                .font(ui::regular(13.0))
+                                                .color(p.danger),
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.add_space(12.0);
+                                if ui::mini_button(ui, &p, "Try again", true).clicked() {
                                     self.close_sync();
                                     self.sync_open = true;
                                     self.open_sync();
                                 }
                             }
                             SyncPhase::Waiting | SyncPhase::Linked => {
+                                ui.add_space(12.0);
                                 if let Some(rows) = self.sync_qr.clone() {
-                                    ui.add_space(10.0);
                                     let n = rows.len();
-                                    let quiet = 2.0_f32;
-                                    let cell = 246.0 / (n as f32 + quiet * 2.0);
-                                    let side = cell * n as f32 + quiet * cell * 2.0;
-                                    let (rect, _) =
-                                        ui.allocate_exact_size(Vec2::splat(side + 20.0), Sense::hover());
-                                    let centre = rect.center();
-                                    let qr = Rect::from_center_size(centre, Vec2::splat(side + 20.0));
+                                    let cell = 240.0 / (n as f32 + 4.0);
+                                    let side = cell * n as f32;
+                                    let card = side + 20.0;
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), card),
+                                        Sense::hover(),
+                                    );
+                                    let qr = Rect::from_center_size(rect.center(), Vec2::splat(card));
                                     ui.painter().rect_filled(qr, CornerRadius::same(12), Color32::WHITE);
                                     let origin = Pos2::new(
-                                        centre.x - cell * n as f32 * 0.5,
-                                        centre.y - cell * n as f32 * 0.5,
+                                        rect.center().x - side * 0.5,
+                                        rect.center().y - side * 0.5,
                                     );
                                     let ink = Color32::from_rgb(0x0B, 0x10, 0x20);
                                     for (y, row) in rows.iter().enumerate() {
@@ -1209,7 +1261,10 @@ impl App {
                                             if !dark {
                                                 continue;
                                             }
-                                            let min = Pos2::new(origin.x + x as f32 * cell, origin.y + y as f32 * cell);
+                                            let min = Pos2::new(
+                                                origin.x + x as f32 * cell,
+                                                origin.y + y as f32 * cell,
+                                            );
                                             ui.painter().rect_filled(
                                                 Rect::from_min_size(min, Vec2::splat(cell + 0.4)),
                                                 CornerRadius::ZERO,
@@ -1218,48 +1273,62 @@ impl App {
                                         }
                                     }
                                 }
-                                ui.add_space(10.0);
+
+                                ui.add_space(12.0);
                                 if self.sync_phase == SyncPhase::Linked {
                                     ui.horizontal(|ui| {
-                                        ui.add_space((380.0 - 140.0) * 0.5);
-                                        ui.label(RichText::new("●").size(11.0).color(p.brand));
-                                        ui.label(RichText::new("Phone connected").font(ui::bold(13.0)).color(p.text));
+                                        let text = "Phone connected";
+                                        let w = 120.0;
+                                        ui.add_space(((ui.available_width() - w) * 0.5).max(0.0));
+                                        let (r, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                                        ui::paint_icon(ui.painter(), Icon::Check, r.center(), 15.0, p.brand);
+                                        ui.add_space(7.0);
+                                        ui.label(RichText::new(text).font(ui::bold(13.0)).color(p.text));
                                     });
                                 } else {
-                                    ui.label(
-                                        RichText::new("Open Awitize on Android → Sync → scan this code")
-                                            .size(13.0)
-                                            .color(p.text_dim),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        let w = 300.0;
+                                        ui.add_space(((ui.available_width() - w) * 0.5).max(0.0));
+                                        let (r, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                                        ui.put(r, egui::Spinner::new().size(13.0).color(p.brand));
+                                        ui.add_space(7.0);
+                                        ui.label(
+                                            RichText::new("Open Awitize on Android → Sync → scan this code")
+                                                .font(ui::regular(13.0))
+                                                .color(p.text_dim),
+                                        );
+                                    });
                                 }
+
                                 if let Some(session) = &self.sync_session {
-                                    ui.add_space(6.0);
+                                    ui.add_space(10.0);
                                     ui.label(
                                         RichText::new(format!(
                                             "Phone and PC must be on the same Wi-Fi · This PC: {}:{}",
                                             session.host, session.port
                                         ))
-                                        .size(12.0)
+                                        .font(ui::regular(12.0))
                                         .color(p.text_dim),
                                     );
                                     if session.ips.len() > 1 {
+                                        ui.add_space(2.0);
                                         ui.label(
                                             RichText::new(format!(
                                                 "If the scan fails, another address on this PC: {}",
                                                 session.ips[1..].join(", ")
                                             ))
-                                            .size(12.0)
+                                            .font(ui::regular(12.0))
                                             .color(p.text_dim),
                                         );
                                     }
                                 }
                                 if self.sync_phase == SyncPhase::Waiting {
-                                    ui.add_space(4.0);
+                                    ui.add_space(2.0);
                                     ui.label(
                                         RichText::new(
                                             "If Windows asks whether to allow Awitize through the firewall, click Allow — pairing needs it.",
                                         )
-                                        .size(12.0)
+                                        .font(ui::regular(12.0))
                                         .color(p.text_dim),
                                     );
                                 }
@@ -1268,7 +1337,7 @@ impl App {
                         }
 
                         if let Some(stats) = self.sync_stats.clone() {
-                            ui.add_space(10.0);
+                            ui.add_space(12.0);
                             Frame::new()
                                 .fill(p.bg_raise)
                                 .corner_radius(CornerRadius::same(10))
@@ -1276,6 +1345,7 @@ impl App {
                                 .inner_margin(Margin::symmetric(12, 10))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 6.0;
                                     let who = if self.sync_sender.is_empty() {
                                         "phone".to_string()
                                     } else {
@@ -1286,7 +1356,7 @@ impl App {
                                             .font(ui::bold(11.0))
                                             .color(p.text_dim),
                                     );
-                                    ui.add_space(4.0);
+                                    ui.add_space(2.0);
                                     let rows = [
                                         (stats.likes_added, "liked songs"),
                                         (stats.playlists_added, "new playlists"),
@@ -1294,34 +1364,47 @@ impl App {
                                         (stats.tracks_added, "playlist tracks"),
                                         (stats.plays_added, "listens"),
                                     ];
+                                    let mut any = false;
                                     for (n, label) in rows {
-                                        if n > 0 {
-                                            ui.label(
-                                                RichText::new(format!("+{n} {label}"))
-                                                    .size(13.0)
-                                                    .color(p.text),
-                                            );
+                                        if n == 0 {
+                                            continue;
                                         }
+                                        any = true;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 7.0;
+                                            let (r, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                                            ui::paint_icon(ui.painter(), Icon::Plus, r.center(), 13.0, p.brand);
+                                            ui.label(
+                                                RichText::new(format!("{n} {label}")).font(ui::regular(13.0)).color(p.text),
+                                            );
+                                        });
                                     }
-                                    if !stats.any() {
+                                    if !any {
                                         ui.label(
                                             RichText::new("Already in sync — nothing new.")
-                                                .size(13.0)
+                                                .font(ui::regular(13.0))
                                                 .color(p.text_dim),
                                         );
                                     }
                                 });
                         }
 
-                        ui.add_space(10.0);
+                        ui.add_space(14.0);
+                        let sep = ui.available_rect_before_wrap();
+                        ui.painter().hline(
+                            sep.x_range(),
+                            sep.top(),
+                            Stroke::new(1.0_f32, p.border),
+                        );
+                        ui.add_space(11.0);
                         ui.label(
                             RichText::new(
                                 "Sync only adds — nothing on either device is ever deleted. Downloads stay on the device that made them.",
                             )
-                            .size(12.0)
+                            .font(ui::regular(12.0))
                             .color(p.text_dim),
                         );
-                        ui.add_space(8.0);
+                        ui.add_space(12.0);
                         if ui::mini_button(ui, &p, "Done", false).clicked() {
                             close = true;
                         }
@@ -1334,6 +1417,62 @@ impl App {
         if close {
             self.close_sync();
         }
+    }
+
+    /// Debug view: every glyph at 48 px on its own tile, so a missing or broken
+    /// path is obvious instead of hiding inside a 17 px button.
+    fn icon_sheet(&mut self, ctx: &egui::Context) {
+        let p = self.palette();
+        let mut log = String::new();
+        let log_on = std::env::var("AWITIZE_ICONS_LOG").is_ok();
+        // probes: isolate which painting primitive works
+        {
+            let r = Rect::from_min_size(Pos2::new(24.0, 620.0), Vec2::splat(96.0));
+            ui_probe(ctx, r, &p);
+        }
+        self.frames += 1;
+        if self.frames == 30 {
+            self.request_shot(ctx, "icons");
+        }
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.bg_base))
+            .show(ctx, |ui| {
+                let names: Vec<&str> = vec![
+                    "play", "pause", "skip-back", "skip-forward", "shuffle", "repeat", "volume-2", "volume-x",
+                    "heart", "search", "house", "compass", "library-big", "chevron-left", "chevron-right",
+                    "x", "smartphone", "ellipsis", "download", "trash", "plus", "mic-vocal",
+                    "list-music", "audio-lines", "check", "triangle-alert", "loader-circle", "trending-up",
+                    "sparkles", "palette", "circle-user-round", "cloud-off", "refresh-cw", "eighth-note",
+                    "clock-3", "maximize-2", "minimize-2", "disc-3", "list-plus", "info",
+                    "user-x", "chevrons-up-down", "face-slightly-smiling",
+                ];
+                let mut x = 24.0;
+                let mut y = 24.0;
+                for name in names {
+                    if x > 1080.0 {
+                        x = 24.0;
+                        y += 112.0;
+                    }
+                    let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::splat(96.0));
+                    ui.painter().rect_filled(rect, CornerRadius::same(8), p.bg_raise);
+                    let n = crate::glyphs::draw_weighted(ui.painter(), name, rect.center(), 48.0, p.text, 2.0);
+                    if log_on {
+                        log.push_str(&format!("{name}:{n}
+"));
+                    }
+                    ui.painter().text(
+                        Pos2::new(rect.center().x, rect.bottom() + 10.0),
+                        Align2::CENTER_TOP,
+                        name,
+                        ui::regular(9.0),
+                        p.text_dim,
+                    );
+                    x += 108.0;
+                }
+                if log_on {
+                    let _ = std::fs::write(std::env::temp_dir().join("awitize-icons.log"), &log);
+                }
+            });
     }
 
     fn write_diag(&self) {
@@ -2098,10 +2237,13 @@ impl App {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
             ui.painter().circle_filled(rect.center(), 16.0, p.brand);
-            ui.painter().circle_filled(rect.center() + Vec2::new(0.0, 1.0), 6.0, p.bg_raise);
-            ui.painter().line_segment(
-                [rect.center() + Vec2::new(4.5, -3.0), rect.center() + Vec2::new(4.5, -14.0)],
-                Stroke::new(2.0_f32, Color32::WHITE),
+            crate::glyphs::draw_weighted(
+                ui.painter(),
+                "audio-lines",
+                rect.center(),
+                18.0,
+                Color32::WHITE,
+                2.5,
             );
             ui.add_space(10.0);
             ui.label(RichText::new("Awitize").font(ui::bold(20.0)).color(p.text));
@@ -2127,11 +2269,10 @@ impl App {
             } else {
                 p.text_dim
             };
-            let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 22.0, rect.center().y), Vec2::splat(20.0));
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(icon_rect));
-            ui::icon(&mut child, icon, 20.0, tint);
+            let icon_centre = Pos2::new(rect.left() + 21.0, rect.center().y);
+            ui::paint_icon(ui.painter(), icon, icon_centre, 18.0, tint);
             ui.painter().text(
-                Pos2::new(rect.left() + 40.0, rect.center().y),
+                Pos2::new(rect.left() + 42.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 label,
                 ui::bold(14.0),
@@ -2862,8 +3003,8 @@ impl App {
 
         // Transport is placed by arithmetic, not by nested layouts: every button
         // shares one baseline, so the row cannot drift by a few pixels.
-        let play = 40.0;
-        let btn = 34.0;
+        let play = 42.0;
+        let btn = 32.0;
         let gap = 10.0;
         let row_w = btn * 4.0 + play + gap * 4.0;
         let mut x = full.center().x - row_w * 0.5 + btn * 0.5;
@@ -2882,7 +3023,14 @@ impl App {
         ui.painter()
             .circle_filled(play_rect.center(), play * 0.5, if hovered { p.brand_hover } else { p.brand });
         let glyph = if self.playing { Icon::Pause } else { Icon::Play };
-        ui::paint_icon(ui.painter(), glyph, play_rect.center(), 20.0, Color32::WHITE);
+        let nudge = if self.playing { 0.0 } else { 1.5 };
+        ui::paint_icon(
+            ui.painter(),
+            glyph,
+            Pos2::new(play_rect.center().x + nudge, play_rect.center().y),
+            18.0,
+            Color32::WHITE,
+        );
         if hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -2905,26 +3053,25 @@ impl App {
         let frac = if total > 0.0 { (self.position / total) as f32 } else { 0.0 };
         let seek_w = (full.width() * 0.34).clamp(180.0, 480.0);
         let seek_y = cy + 21.0;
-        let seek_rect = Rect::from_center_size(Pos2::new(full.center().x, seek_y), Vec2::new(seek_w, 16.0));
+        let shown = self.scrub.unwrap_or(frac);
+        let seek_rect = Rect::from_center_size(Pos2::new(full.center().x, seek_y), Vec2::new(seek_w, 18.0));
         ui.painter().text(
             Pos2::new(seek_rect.left() - 10.0, seek_rect.center().y),
             Align2::RIGHT_CENTER,
-            fmt_secs(self.position),
+            fmt_secs(if let Some(f) = self.scrub { f as f64 * total } else { self.position }),
             ui::regular(11.5),
             p.text_dim,
         );
-        let resp = ui::progress_bar(ui, &p, frac, seek_w, 4.0);
-        let bar_rect = Rect::from_center_size(seek_rect.center(), Vec2::new(seek_w, 4.0));
-        let hit = ui.interact(
-            Rect::from_center_size(seek_rect.center(), Vec2::new(seek_w, 16.0)),
-            ui.id().with("seek"),
-            Sense::click_and_drag(),
-        );
-        let _ = resp;
-        if (hit.clicked() || hit.dragged()) && total > 0.0 {
-            if let Some(pos) = hit.interact_pointer_pos() {
-                let f = ((pos.x - bar_rect.left()) / bar_rect.width()).clamp(0.0, 1.0);
-                self.acts.push(Act::Seek(f as f64 * total));
+        let mut seek_ui = ui.new_child(egui::UiBuilder::new().max_rect(seek_rect));
+        let out = ui::slider_track(&mut seek_ui, &p, shown, seek_w, 18.0, true);
+        if let Some(f) = out.fraction {
+            self.scrub = Some(f);
+        }
+        if !out.dragging {
+            if let Some(f) = self.scrub.take() {
+                if total > 0.0 {
+                    self.acts.push(Act::Seek(f as f64 * total));
+                }
             }
         }
         ui.painter().text(
@@ -3017,18 +3164,17 @@ impl App {
         ) {
             self.acts.push(Act::ToggleMute);
         }
-        let slider_w = 84.0;
+        let slider_w = 96.0;
         let slider_rect = Rect::from_center_size(
             Pos2::new(right_edge - 34.0 - slider_w * 0.5, cy),
-            Vec2::new(slider_w, 20.0),
+            Vec2::new(slider_w, 18.0),
         );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(slider_rect), |ui| {
-            ui.spacing_mut().slider_width = slider_w - 8.0;
-            let mut vol = self.store.settings.volume;
-            if ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false)).changed() {
-                self.acts.push(Act::SetVolume(vol));
-            }
-        });
+        let mut vol_ui = ui.new_child(egui::UiBuilder::new().max_rect(slider_rect));
+        let vol = if self.store.settings.muted { 0.0 } else { self.store.settings.volume };
+        let out = ui::slider_track(&mut vol_ui, &p, vol, slider_w, 18.0, true);
+        if let Some(f) = out.fraction {
+            self.acts.push(Act::SetVolume(f));
+        }
         let mut rx = right_edge - 34.0 - slider_w - 30.0;
         if ui::transport_button(ui, &p, ui::TransportButton { centre: Pos2::new(rx, cy), box_size: 34.0, kind: Icon::Queue, size: 17.0, tint: if self.queue_open { p.brand } else { p.text_dim }, salt: "t-queue" }) {
             self.queue_open = !self.queue_open;
@@ -3151,7 +3297,7 @@ impl App {
                 let r = ui.max_rect();
                 ui.painter().vline(r.left() - 13.0, r.y_range(), Stroke::new(1.0_f32, p.border));
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Queue").font(ui::bold(15.0)).color(p.text));
+                    ui.label(RichText::new("Up next").font(ui::bold(15.0)).color(p.text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui::icon_button(ui, &p, Icon::Minimize, 16.0, p.text_dim).clicked() {
                             self.queue_open = false;
@@ -3583,15 +3729,21 @@ impl App {
         self.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(5));
         let mut y = -104.0;
         for toast in self.toasts.iter().rev() {
+            let age = toast.at.elapsed().as_secs_f32();
+            let t = (age / 0.16).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+            let slide = 10.0 * (1.0 - ease);
+            let alpha = ease;
             let (color, icon) = match toast.kind {
                 ToastKind::Ok => (p.text, Some((Icon::HeartFilled, p.brand))),
                 ToastKind::Info => (p.text, Some((Icon::Queue, p.text_dim))),
                 ToastKind::Err => (p.text, Some((Icon::Trash, p.danger))),
             };
             egui::Area::new(egui::Id::new(format!("toast-{}", toast.at.elapsed().as_millis())))
-                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, y))
+                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, y + slide))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
+                    ui.set_opacity(alpha);
                     Frame::new()
                         .fill(p.elev)
                         .corner_radius(CornerRadius::same(8))
@@ -3643,7 +3795,7 @@ impl App {
                 self.menu = None;
             }
         }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+        if ctx.input(|i| i.modifiers.command && (i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::F))) {
             self.search_focus = true;
         }
         if let Some(item) = self.current.clone() {
@@ -3688,8 +3840,17 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.maximise_pending {
-            self.maximise_pending = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            // Maximized is requested in the viewport builder; this only catches
+            // the case where the window manager ignored it, and never fights a
+            // window the user has already resized themselves.
+            let maximized = ctx.input(|i| i.viewport().maximized);
+            if maximized == Some(true) {
+                self.maximise_pending = false;
+            } else if self.frames > 6 {
+                self.maximise_pending = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+            self.frames += 1;
         }
         self.take_shot(ctx);
         self.art.tick();
@@ -3700,6 +3861,10 @@ impl eframe::App for App {
         self.hotkeys(ctx);
         theme::apply(ctx, self.theme);
 
+        if std::env::var("AWITIZE_ICONS").is_ok() {
+            self.icon_sheet(ctx);
+            return;
+        }
         if self.screen == Screen::Gate {
             self.gate_ui(ctx);
         } else {

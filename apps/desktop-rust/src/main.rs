@@ -4,6 +4,7 @@
 mod api;
 mod app;
 mod audio;
+mod glyphs;
 mod jobs;
 mod lyrics;
 mod model;
@@ -26,11 +27,15 @@ fn main() -> eframe::Result {
         .unwrap_or_else(|_| store::default_dir());
     let base = std::env::var("AWITIZE_API").unwrap_or_else(|_| "http://127.0.0.1:8765".to_string());
     let mut owned = sidecar::ensure(&base);
+    // The shipped app icon, taken from the release we are porting.
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 760.0])
             .with_min_inner_size([1100.0, 680.0])
             .with_maximized(true)
+            .with_visible(true)
+            .with_icon(icon.unwrap_or_default())
             .with_title("Awitize")
             .with_app_id("com.awitize.player"),
         ..Default::default()
