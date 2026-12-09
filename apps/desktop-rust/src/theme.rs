@@ -6,17 +6,43 @@ use eframe::egui::{self, Color32};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThemeId {
     Awitize,
+    Aurora,
+    Midnight,
+    Sunset,
+    Forest,
+    Rose,
+    Mono,
+    Amoled,
     Spotify,
     Youtube,
     Soundcloud,
 }
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 4] = [Self::Awitize, Self::Spotify, Self::Youtube, Self::Soundcloud];
+    pub const ALL: [ThemeId; 11] = [
+        Self::Awitize,
+        Self::Aurora,
+        Self::Midnight,
+        Self::Sunset,
+        Self::Forest,
+        Self::Rose,
+        Self::Mono,
+        Self::Amoled,
+        Self::Spotify,
+        Self::Youtube,
+        Self::Soundcloud,
+    ];
 
     pub fn key(self) -> &'static str {
         match self {
             Self::Awitize => "awitize",
+            Self::Aurora => "aurora",
+            Self::Midnight => "midnight",
+            Self::Sunset => "sunset",
+            Self::Forest => "forest",
+            Self::Rose => "rose",
+            Self::Mono => "mono",
+            Self::Amoled => "amoled",
             Self::Spotify => "spotify",
             Self::Youtube => "youtube",
             Self::Soundcloud => "soundcloud",
@@ -26,19 +52,41 @@ impl ThemeId {
     pub fn label(self) -> &'static str {
         match self {
             Self::Awitize => "Awitize",
+            Self::Aurora => "Aurora",
+            Self::Midnight => "Midnight",
+            Self::Sunset => "Sunset",
+            Self::Forest => "Forest",
+            Self::Rose => "Rosé",
+            Self::Mono => "Mono",
+            Self::Amoled => "AMOLED",
             Self::Spotify => "Spotify",
             Self::Youtube => "YouTube",
             Self::Soundcloud => "SoundCloud",
         }
     }
 
-    pub fn from_key(key: &str) -> Self {
-        match key {
-            "spotify" => Self::Spotify,
-            "youtube" => Self::Youtube,
-            "soundcloud" => Self::Soundcloud,
-            _ => Self::Awitize,
+    pub fn blurb(self) -> &'static str {
+        match self {
+            Self::Awitize => "The house blue",
+            Self::Aurora => "Teal after dark",
+            Self::Midnight => "Violet night",
+            Self::Sunset => "Warm dusk",
+            Self::Forest => "Deep green",
+            Self::Rose => "Pink glow",
+            Self::Mono => "Grey scale",
+            Self::Amoled => "True black",
+            Self::Spotify => "Green on black",
+            Self::Youtube => "Red on black",
+            Self::Soundcloud => "Orange ember",
         }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|t| t.key() == key)
+            .unwrap_or(Self::Awitize)
     }
 
     pub fn next(self) -> Self {
@@ -84,6 +132,111 @@ pub fn palette(id: ThemeId) -> Palette {
             danger: rgb(0xF62E5C),
             border: Color32::from_rgba_unmultiplied(148, 175, 255, 30),
             track: rgb(0x26314F),
+        },
+        ThemeId::Aurora => Palette {
+            bg_base: rgb(0x08131A),
+            bg_raise: rgb(0x0E1D26),
+            bg_hover: rgb(0x152B36),
+            bg_panel: rgb(0x0A171F),
+            elev: rgb(0x123040),
+            art_bg: rgb(0x0B1922),
+            brand: rgb(0x2BE0C8),
+            brand_hover: rgb(0x6BF0DE),
+            text: rgb(0xECFFF9),
+            text_dim: rgb(0x8FB3AE),
+            danger: rgb(0xFF5C7A),
+            border: Color32::from_rgba_unmultiplied(120, 240, 220, 32),
+            track: rgb(0x1E3B45),
+        },
+        ThemeId::Midnight => Palette {
+            bg_base: rgb(0x0A0918),
+            bg_raise: rgb(0x121029),
+            bg_hover: rgb(0x1B1838),
+            bg_panel: rgb(0x0C0B1E),
+            elev: rgb(0x181534),
+            art_bg: rgb(0x0D0C20),
+            brand: rgb(0x8B5CFF),
+            brand_hover: rgb(0xB388FF),
+            text: rgb(0xF1EDFF),
+            text_dim: rgb(0xA198C9),
+            danger: rgb(0xFF4D7C),
+            border: Color32::from_rgba_unmultiplied(150, 120, 255, 32),
+            track: rgb(0x2A2450),
+        },
+        ThemeId::Sunset => Palette {
+            bg_base: rgb(0x170D12),
+            bg_raise: rgb(0x221318),
+            bg_hover: rgb(0x301B21),
+            bg_panel: rgb(0x1B0F15),
+            elev: rgb(0x2A181E),
+            art_bg: rgb(0x191016),
+            brand: rgb(0xFF7A45),
+            brand_hover: rgb(0xFFA46B),
+            text: rgb(0xFFF3EC),
+            text_dim: rgb(0xBFA294),
+            danger: rgb(0xFF4D6D),
+            border: Color32::from_rgba_unmultiplied(255, 160, 120, 32),
+            track: rgb(0x3E2620),
+        },
+        ThemeId::Forest => Palette {
+            bg_base: rgb(0x08120E),
+            bg_raise: rgb(0x0F1C16),
+            bg_hover: rgb(0x17291F),
+            bg_panel: rgb(0x0A1611),
+            elev: rgb(0x14251C),
+            art_bg: rgb(0x0A1712),
+            brand: rgb(0x3DDC84),
+            brand_hover: rgb(0x74EEAA),
+            text: rgb(0xECFFF2),
+            text_dim: rgb(0x8FB6A0),
+            danger: rgb(0xFF5C5C),
+            border: Color32::from_rgba_unmultiplied(120, 230, 170, 30),
+            track: rgb(0x22402F),
+        },
+        ThemeId::Rose => Palette {
+            bg_base: rgb(0x140C11),
+            bg_raise: rgb(0x1F121A),
+            bg_hover: rgb(0x2C1924),
+            bg_panel: rgb(0x180E14),
+            elev: rgb(0x271521),
+            art_bg: rgb(0x160D13),
+            brand: rgb(0xFF5C8A),
+            brand_hover: rgb(0xFF8CAD),
+            text: rgb(0xFFEFF4),
+            text_dim: rgb(0xC298A9),
+            danger: rgb(0xFF3B5C),
+            border: Color32::from_rgba_unmultiplied(255, 130, 165, 32),
+            track: rgb(0x3A2130),
+        },
+        ThemeId::Mono => Palette {
+            bg_base: rgb(0x101013),
+            bg_raise: rgb(0x191A1F),
+            bg_hover: rgb(0x24262C),
+            bg_panel: rgb(0x121316),
+            elev: rgb(0x212329),
+            art_bg: rgb(0x121317),
+            brand: rgb(0xE8E9EF),
+            brand_hover: rgb(0xFFFFFF),
+            text: rgb(0xF4F5F8),
+            text_dim: rgb(0x9EA1AC),
+            danger: rgb(0xFF6B6B),
+            border: Color32::from_rgba_unmultiplied(230, 232, 240, 30),
+            track: rgb(0x33363E),
+        },
+        ThemeId::Amoled => Palette {
+            bg_base: rgb(0x000000),
+            bg_raise: rgb(0x0A0A0C),
+            bg_hover: rgb(0x16161A),
+            bg_panel: rgb(0x050506),
+            elev: rgb(0x121216),
+            art_bg: rgb(0x08080A),
+            brand: rgb(0x00E5A0),
+            brand_hover: rgb(0x4CFFC4),
+            text: rgb(0xFFFFFF),
+            text_dim: rgb(0x8E8E96),
+            danger: rgb(0xFF4D5E),
+            border: Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+            track: rgb(0x222228),
         },
         ThemeId::Spotify => Palette {
             bg_base: rgb(0x121212),
@@ -200,10 +353,65 @@ mod tests {
     #[test]
     fn themes_cycle_and_round_trip() {
         let mut t = ThemeId::Awitize;
-        for _ in 0..4 {
+        for _ in 0..ThemeId::ALL.len() {
             t = t.next();
         }
         assert_eq!(t, ThemeId::Awitize);
+        for id in ThemeId::ALL {
+            assert_eq!(ThemeId::from_key(id.key()), id);
+        }
+    }
+
+    fn luminance(c: Color32) -> f32 {
+        let f = |v: u8| {
+            let s = v as f32 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let (la, lb) = (luminance(a), luminance(b));
+        let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn every_theme_stays_readable() {
+        for id in ThemeId::ALL {
+            let p = palette(id);
+            assert!(
+                contrast(p.text, p.bg_base) >= 7.0,
+                "{} body text contrast {:.1}",
+                id.label(),
+                contrast(p.text, p.bg_base)
+            );
+            assert!(
+                contrast(p.text_dim, p.bg_base) >= 4.5,
+                "{} dim text contrast {:.1}",
+                id.label(),
+                contrast(p.text_dim, p.bg_base)
+            );
+            assert!(
+                contrast(p.text, p.bg_raise) >= 6.0,
+                "{} panel text contrast {:.1}",
+                id.label(),
+                contrast(p.text, p.bg_raise)
+            );
+            assert_ne!(p.brand, p.text_dim, "{} needs a visible accent", id.label());
+        }
+    }
+
+    #[test]
+    fn theme_keys_are_unique_and_parsable() {
+        let mut keys: Vec<&str> = ThemeId::ALL.iter().map(|t| t.key()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), ThemeId::ALL.len());
         for id in ThemeId::ALL {
             assert_eq!(ThemeId::from_key(id.key()), id);
         }

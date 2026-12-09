@@ -230,6 +230,7 @@ pub struct App {
     gate_new: Option<String>,
     gate_focus: bool,
     theme: ThemeId,
+    theme_open: bool,
 
     acts: Vec<Act>,
     last_tick: Instant,
@@ -297,6 +298,7 @@ impl App {
             gate_new: None,
             gate_focus: false,
             theme,
+            theme_open: false,
             acts: Vec::new(),
             last_tick: Instant::now(),
             smoke: std::env::var("AWITIZE_SMOKE").ok().map(|_| Smoke::default()),
@@ -1318,6 +1320,39 @@ impl App {
             }
             22 if reach(1500) => {
                 self.request_shot(ctx, "11-theme");
+                state.stage = 23;
+                state.mark = Instant::now();
+            }
+            23 if reach(1600) => {
+                self.theme_open = true;
+                state.stage = 24;
+                state.mark = Instant::now();
+            }
+            24 if reach(1500) => {
+                self.request_shot(ctx, "12-themes");
+                state.stage = 25;
+                state.mark = Instant::now();
+            }
+            25 if reach(1600) => {
+                self.theme_open = false;
+                self.acts.push(Act::SetTheme(ThemeId::Midnight));
+                state.stage = 26;
+                state.mark = Instant::now();
+            }
+            26 if reach(1500) => {
+                self.request_shot(ctx, "13-midnight");
+                self.acts.push(Act::SetTheme(ThemeId::Aurora));
+                state.stage = 27;
+                state.mark = Instant::now();
+            }
+            27 if reach(1500) => {
+                self.request_shot(ctx, "14-aurora");
+                self.acts.push(Act::SetTheme(ThemeId::Amoled));
+                state.stage = 28;
+                state.mark = Instant::now();
+            }
+            28 if reach(1500) => {
+                self.request_shot(ctx, "15-amoled");
                 state.stage = 15;
                 state.mark = Instant::now();
             }
@@ -1656,13 +1691,24 @@ impl App {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(6.0);
-                    let next = self.theme.next();
-                    if ui
-                        .add(egui::Button::new(RichText::new(self.theme.label()).size(11.0)).frame(false))
-                        .on_hover_text("Switch theme")
-                        .clicked()
-                    {
-                        self.acts.push(Act::SetTheme(next));
+                    let label = self.theme.label();
+                    let swatch = self.palette().brand;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(96.0, 26.0), Sense::click());
+                    let bg = if resp.hovered() { p.bg_hover } else { Color32::TRANSPARENT };
+                    ui.painter().rect_filled(rect, CornerRadius::same(13), bg);
+                    ui.painter().circle_filled(Pos2::new(rect.left() + 13.0, rect.center().y), 6.0, swatch);
+                    ui.painter().text(
+                        Pos2::new(rect.left() + 26.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        ui::truncate(label, 9),
+                        FontId::proportional(11.5),
+                        p.text_dim,
+                    );
+                    if resp.clicked() {
+                        self.theme_open = !self.theme_open;
+                    }
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                 });
             });
@@ -2227,6 +2273,103 @@ impl App {
         });
     }
 
+
+    fn theme_picker(&mut self, ctx: &egui::Context) {
+        if !self.theme_open {
+            return;
+        }
+        let p = self.palette();
+        let mut close = false;
+        egui::Area::new(egui::Id::new("theme-picker"))
+            .anchor(Align2::LEFT_BOTTOM, Vec2::new(14.0, -134.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(p.elev)
+                    .corner_radius(CornerRadius::same(14))
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(312.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Theme").size(15.0).strong().color(p.text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui::icon_button(ui, &p, Icon::Minimize, 15.0, p.text_dim).clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("Pick a mood — the whole app repaints.")
+                                .size(11.5)
+                                .color(p.text_dim),
+                        );
+                        ui.add_space(8.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        ui.horizontal_wrapped(|ui| {
+                        for id in ThemeId::ALL {
+                            let tp = theme::palette(id);
+                            let selected = id == self.theme;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(148.0, 50.0), Sense::click());
+                            let bg = if selected {
+                                p.bg_hover
+                            } else if resp.hovered() {
+                                p.bg_raise
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            ui.painter().rect_filled(rect, CornerRadius::same(10), bg);
+                            if selected {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    CornerRadius::same(10),
+                                    Stroke::new(1.0_f32, p.brand),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            let sw = Rect::from_min_size(
+                                Pos2::new(rect.left() + 9.0, rect.center().y - 13.0),
+                                Vec2::splat(26.0),
+                            );
+                            ui.painter().rect_filled(sw, CornerRadius::same(8), tp.bg_base);
+                            ui.painter().circle_filled(sw.center(), 6.0, tp.brand);
+                            ui.painter().circle_filled(
+                                Pos2::new(sw.center().x + 7.0, sw.center().y + 6.0),
+                                4.0,
+                                tp.brand_hover,
+                            );
+                            ui.painter().text(
+                                Pos2::new(rect.left() + 44.0, rect.center().y - 8.0),
+                                Align2::LEFT_CENTER,
+                                id.label(),
+                                FontId::proportional(12.5),
+                                p.text,
+                            );
+                            ui.painter().text(
+                                Pos2::new(rect.left() + 44.0, rect.center().y + 8.0),
+                                Align2::LEFT_CENTER,
+                                id.blurb(),
+                                FontId::proportional(10.5),
+                                p.text_dim,
+                            );
+                            if resp.clicked() {
+                                self.acts.push(Act::SetTheme(id));
+                                close = true;
+                            }
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                        }
+                        });
+                    });
+            });
+        if close {
+            self.theme_open = false;
+        }
+    }
+
     fn queue_panel(&mut self, ctx: &egui::Context) {
         if !self.queue_open {
             return;
@@ -2706,6 +2849,7 @@ impl eframe::App for App {
                     });
             }
             self.detail_window(ctx);
+            self.theme_picker(ctx);
             self.context_menu(ctx);
             self.playlist_dialog(ctx);
         }
