@@ -171,6 +171,71 @@ impl Offline {
         }
     }
 
+    /// Audio bytes for in-app playback: the offline copy when there is one,
+    /// otherwise a one-shot download that leaves nothing on disk.
+    pub async fn bytes_for(
+        &self,
+        resolver: &Resolver,
+        video_id: &str,
+    ) -> Result<Vec<u8>, ApiError> {
+        if !valid_video_id(video_id) {
+            return Err(ApiError::bad_id());
+        }
+        if let Some(path) = self.file_for(video_id) {
+            return tokio::fs::read(&path)
+                .await
+                .map_err(|e| ApiError::internal(format!("Read failed: {e}")));
+        }
+        let (_via, fmt) = resolver.resolve_audio(video_id, true).await?;
+        let mut url = resolver.fix_host(&fmt.url).await;
+        let path = std::env::temp_dir().join(format!(
+            "awitize-play-{}-{}.part",
+            video_id,
+            std::process::id()
+        ));
+        let mut file = tokio::fs::File::create(&path).await?;
+        let mut written: u64 = 0;
+        let mut attempts: u32 = 0;
+        let mut reresolved = false;
+        let outcome = loop {
+            match download_chunk(resolver.client(), &url, written, DL_CHUNK, &mut file).await {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    written += n;
+                    if n < DL_CHUNK {
+                        break Ok(());
+                    }
+                }
+                Err(e) => {
+                    attempts += 1;
+                    if attempts >= 3 {
+                        break Err(e);
+                    }
+                    if (e.contains("403") || e.contains("410")) && !reresolved {
+                        reresolved = true;
+                        if let Ok((_, fresh)) = resolver.resolve_audio(video_id, true).await {
+                            url = resolver.fix_host(&fresh.url).await;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        };
+        drop(file);
+        let bytes = match outcome {
+            Ok(()) => tokio::fs::read(&path).await.unwrap_or_default(),
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&path).await;
+                return Err(ApiError::internal(format!("Download failed: {e}")));
+            }
+        };
+        let _ = tokio::fs::remove_file(&path).await;
+        if bytes.is_empty() {
+            return Err(ApiError::internal("Download failed: empty audio"));
+        }
+        Ok(bytes)
+    }
+
     pub async fn save(
         &self,
         resolver: &Resolver,

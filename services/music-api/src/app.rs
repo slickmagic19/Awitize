@@ -112,6 +112,7 @@ pub fn router(app: Shared) -> Router {
         .route("/album/{browse_id}", get(album))
         .route("/artist/{browse_id}", get(artist))
         .route("/stream/{video_id}", get(stream))
+        .route("/audio/{video_id}", get(audio))
         .route("/lyrics/full", get(lyrics_full))
         .route("/explore", get(explore))
         .route("/mood", get(mood))
@@ -373,6 +374,21 @@ async fn mood(
             format!("Mood fetch failed. Retry in a bit. ({e})"),
         )),
     }
+}
+
+// Playback bytes, straight from the sidecar so the client never talks to
+// googlevideo and saved tracks start instantly.
+async fn audio(
+    State(app): State<Shared>,
+    AxumPath(video_id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let bytes = app.offline.bytes_for(&app.resolver, &video_id).await?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "audio/mp4")
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
 }
 
 async fn offline_save(
