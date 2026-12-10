@@ -608,6 +608,61 @@ pub fn paint_control(
 
 // ---------------------------------------------------------------- widgets
 
+/// The shell's one primary action: a brand pill with a glyph and a label.
+/// Used for "Play all" on a page header and for the collection cards' action.
+pub fn primary_button(ui: &mut Ui, palette: &Palette, icon: Icon, label: &str) -> Response {
+    let font = bold(13.0);
+    let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), palette.text).size().x;
+    let width = text_w + 48.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
+    let lift = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+    let bg = palette.brand.lerp_to_gamma(palette.brand_hover, lift);
+    ui.painter().rect_filled(rect, CornerRadius::same(18), bg);
+    paint_icon(ui.painter(), icon, Pos2::new(rect.left() + 20.0, rect.center().y), 14.0, Color32::WHITE);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, Color32::WHITE);
+    ui.painter().galley(
+        Pos2::new(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        Color32::WHITE,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// The outline of a rounded rectangle as a point path, so it can be handed to
+/// `Shape::dashed_line` — egui's own stroke helper is solid only.
+pub fn rounded_rect_path(rect: Rect, radius: f32, steps: usize) -> Vec<Pos2> {
+    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0);
+    let mut pts = Vec::new();
+    let corners = [
+        (rect.left() + r, rect.top() + r, std::f32::consts::PI, 1.5 * std::f32::consts::PI),
+        (rect.right() - r, rect.top() + r, 1.5 * std::f32::consts::PI, 2.0 * std::f32::consts::PI),
+        (rect.right() - r, rect.bottom() - r, 0.0, 0.5 * std::f32::consts::PI),
+        (rect.left() + r, rect.bottom() - r, 0.5 * std::f32::consts::PI, std::f32::consts::PI),
+    ];
+    for (cx, cy, a0, a1) in corners {
+        for i in 0..=steps {
+            let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
+            pts.push(Pos2::new(cx + a.cos() * r, cy + a.sin() * r));
+        }
+    }
+    pts.push(pts[0]);
+    pts
+}
+
+/// The corner rounding a mosaic quadrant carries: only the outer corners of a
+/// 2x2 grid meet the card's edge, so only those are rounded.
+pub fn quadrant_rounding(index: usize, radius: u8) -> CornerRadius {
+    match index {
+        0 => CornerRadius { nw: radius, ne: 0, sw: 0, se: 0 },
+        1 => CornerRadius { nw: 0, ne: radius, sw: 0, se: 0 },
+        2 => CornerRadius { nw: 0, ne: 0, sw: 0, se: 0 },
+        _ => CornerRadius { nw: 0, ne: 0, sw: 0, se: 0 },
+    }
+}
+
 pub fn chip_icon(ui: &mut Ui, palette: &Palette, icon: Icon, text: &str, selected: bool) -> Response {
     let width = ui.painter().layout_no_wrap(text.to_string(), regular(13.0), palette.text).size().x + 58.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
@@ -1270,6 +1325,24 @@ pub fn eq_bars(painter: &egui::Painter, centre: Pos2, height: f32, color: Color3
             .ctx()
             .request_repaint_after(std::time::Duration::from_millis(50));
     }
+}
+
+/// Shortens `text` until it fits `width` pixels, measuring as it goes. Used
+/// where a label shares a row with controls and must never run underneath them.
+pub fn fit(text: &str, font: FontId, width: f32, painter: &egui::Painter) -> String {
+    if painter.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE).size().x <= width {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut cut = chars.len();
+    while cut > 1 {
+        cut -= 1;
+        let candidate: String = chars[..cut].iter().collect::<String>() + "…";
+        if painter.layout_no_wrap(candidate.clone(), font.clone(), Color32::WHITE).size().x <= width {
+            return candidate;
+        }
+    }
+    "…".to_string()
 }
 
 pub fn truncate(s: &str, max: usize) -> String {

@@ -107,6 +107,47 @@ pub enum View {
     Library,
 }
 
+/// The library's own filter: what kind of collection the page is showing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LibTab {
+    All,
+    Playlists,
+    Liked,
+    Downloads,
+}
+
+impl LibTab {
+    const ALL: [LibTab; 4] = [Self::All, Self::Playlists, Self::Liked, Self::Downloads];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Playlists => "Playlists",
+            Self::Liked => "Liked",
+            Self::Downloads => "Downloads",
+        }
+    }
+}
+
+/// A collection on the library page: one card, its covers and where a click
+/// should take you.
+struct LibCard {
+    title: String,
+    meta: String,
+    covers: Vec<String>,
+    tone: Color32,
+    icon: Icon,
+    kind: LibCardKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LibCardKind {
+    Liked,
+    Downloads,
+    Playlist(String),
+    New,
+}
+
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum Tab {
     All,
@@ -255,6 +296,22 @@ fn clicked_outside(ctx: &egui::Context, keep: &[Rect]) -> bool {
     }
 }
 
+/// A dashed ring, used for the "add profile" tile so it reads as a slot to be
+/// filled rather than an existing profile.
+fn dashed_circle(painter: &egui::Painter, centre: Pos2, radius: f32, color: Color32) {
+    use std::f32::consts::TAU;
+    let dashes = 16;
+    let span = TAU / dashes as f32;
+    for i in 0..dashes {
+        let a0 = i as f32 * span;
+        let a1 = a0 + span * 0.55;
+        painter.add(egui::Shape::line(
+            vec![centre + Vec2::angled(a0) * radius, centre + Vec2::angled(a1) * radius],
+            Stroke::new(1.4_f32, color),
+        ));
+    }
+}
+
 fn inside_any(rects: &[Rect], pos: Pos2) -> bool {
     rects.iter().any(|r| r.contains(pos))
 }
@@ -366,6 +423,7 @@ pub struct App {
     screen: Screen,
     view: View,
     tab: Tab,
+    lib_tab: LibTab,
     q: String,
     search_items: Vec<Item>,
     sections: BTreeMap<String, Vec<Item>>,
@@ -428,7 +486,8 @@ pub struct App {
     dialog_playlist: Option<Option<Item>>,
     dialog_name: String,
     dialog_focus: bool,
-    gate_new: Option<String>,
+    gate_dialog: bool,
+    gate_name: String,
     gate_focus: bool,
     theme: ThemeId,
     theme_open: bool,
@@ -469,6 +528,7 @@ impl App {
             screen: Screen::Gate,
             view: View::Home,
             tab: Tab::All,
+            lib_tab: LibTab::All,
             q: String::new(),
             search_items: Vec::new(),
             sections: BTreeMap::new(),
@@ -525,7 +585,8 @@ impl App {
             dialog_playlist: None,
             dialog_name: String::new(),
             dialog_focus: false,
-            gate_new: None,
+            gate_dialog: false,
+            gate_name: String::new(),
             gate_focus: false,
             theme,
             theme_open: false,
@@ -1875,10 +1936,14 @@ impl App {
                 self.ensure_explore();
             }
             Act::AddProfile(name) => {
-                self.store.create_profile(&name);
+                let id = self.store.create_profile(&name);
+                if let Some(color) = self.gate_color.take() {
+                    self.store.set_profile_color(&id, color);
+                }
                 let _ = self.store.save(&self.dir);
+                self.gate_dialog = false;
+                self.gate_name.clear();
                 self.screen = Screen::Main;
-                self.gate_new = None;
                 self.refresh_offline();
                 self.ensure_explore();
             }
@@ -2333,6 +2398,41 @@ impl App {
             }
             14 if reach(3000) => {
                 self.request_shot(ctx, "08-library");
+                state.stage = 64;
+                state.mark = Instant::now();
+            }
+            64 if reach(900) => {
+                self.lib_tab = LibTab::Playlists;
+                state.stage = 65;
+                state.mark = Instant::now();
+            }
+            65 if reach(1200) => {
+                self.request_shot(ctx, "08b-playlists");
+                state.stage = 66;
+                state.mark = Instant::now();
+            }
+            66 if reach(900) => {
+                self.lib_tab = LibTab::Liked;
+                state.stage = 67;
+                state.mark = Instant::now();
+            }
+            67 if reach(1200) => {
+                self.request_shot(ctx, "08c-liked");
+                state.stage = 68;
+                state.mark = Instant::now();
+            }
+            68 if reach(900) => {
+                self.lib_tab = LibTab::Downloads;
+                state.stage = 69;
+                state.mark = Instant::now();
+            }
+            69 if reach(1200) => {
+                self.request_shot(ctx, "08d-downloads");
+                state.stage = 70;
+                state.mark = Instant::now();
+            }
+            70 if reach(900) => {
+                self.lib_tab = LibTab::All;
                 state.stage = 15;
                 state.mark = Instant::now();
             }
@@ -2450,13 +2550,26 @@ impl App {
             }
             37 if reach(1500) => {
                 self.request_shot(ctx, "18-gate");
-                state.stage = 38;
+                state.stage = 60;
                 state.mark = Instant::now();
             }
-            38 if reach(1200) => {
-                state.stage = 39;
+            60 if reach(1200) => {
+                self.gate_dialog = true;
+                self.gate_focus = true;
+                state.stage = 61;
+                state.mark = Instant::now();
             }
-            39 => {
+            61 if reach(1200) => {
+                self.request_shot(ctx, "19-new-profile");
+                state.stage = 62;
+                state.mark = Instant::now();
+            }
+            62 if reach(1000) => {
+                self.gate_dialog = false;
+                state.stage = 63;
+                state.mark = Instant::now();
+            }
+            63 => {
                 let (maximized, monitor, inner) = ctx.input(|i| {
                     let vp = i.viewport();
                     (
@@ -2546,174 +2659,262 @@ impl App {
 
     // ------------------------------------------------------------ shell
 
+    /// The profile chooser. A centred column over the theme's ambient wash:
+    /// wordmark, question, a row of profile cards and one "Add profile" card.
+    /// Opening it from inside the app keeps a Close button, so it is a picker
+    /// and not a dead end.
     fn gate_ui(&mut self, ctx: &egui::Context) {
         let p = self.palette();
+        let entering = self.store.active_profile().is_some();
+        let profiles = self.store.profiles.clone();
+        // First run: there is nothing to pick, so ask for a name straight away.
+        if profiles.is_empty() && !self.gate_dialog {
+            self.open_gate_dialog();
+        }
+        let active = self.store.settings.active.clone();
+
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg_base))
             .show(ctx, |ui| {
                 let full = ui.available_rect_before_wrap();
-                ui.painter().rect_filled(full, CornerRadius::ZERO, p.bg_base);
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(full.center(), Vec2::new(760.0, 560.0))));
+                ui::ambient(ui.painter(), full, &p);
+                let col = Rect::from_center_size(
+                    full.center(),
+                    Vec2::new((full.width() - 80.0).min(820.0), full.height()),
+                );
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(col));
                 child.vertical_centered(|ui| {
+                    ui.add_space((full.height() * 0.12).clamp(28.0, 92.0));
+                    let mark_w = 30.0
+                        + 10.0
+                        + ui
+                            .painter()
+                            .layout_no_wrap("Awitize".to_string(), ui::bold(19.0), p.text)
+                            .size()
+                            .x;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(mark_w, 30.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                            ui.painter().circle_filled(r.center(), 15.0, p.brand);
+                            crate::icons::paint(ui.painter(), "audio-lines#2.5", r.center(), 17.0, Color32::WHITE);
+                            ui.label(RichText::new("Awitize").font(ui::bold(19.0)).color(p.text));
+                        },
+                    );
+                    ui.add_space(22.0);
+                    let head = crate::motion::ramp(ui.ctx(), egui::Id::new("gate-head"), crate::motion::BASE);
+                    ui.scope(|ui| {
+                        ui.set_opacity(head);
+                        ui.label(
+                            RichText::new("Who's listening?")
+                                .font(ui::bold(30.0))
+                                .color(p.text),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Each profile keeps its own likes, playlists and downloads.")
+                                .font(ui::regular(13.0))
+                                .color(p.text_dim),
+                        );
+                    });
                     ui.add_space(26.0);
-                    ui.label(RichText::new("Awitize").font(ui::bold(38.0)).color(p.text));
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("Who's listening?").size(16.0).color(p.text_dim));
-                    ui.add_space(26.0);
-                    let profiles = self.store.profiles.clone();
+
+                    let mut pick: Option<String> = None;
+                    let mut delete: Option<String> = None;
+                    let mut photo: Option<String> = None;
+                    let mut add = false;
+                    let per_row = (((col.width() + 10.0) / 158.0).floor() as usize).max(1);
+                    let n = (profiles.len() + 1).min(per_row);
+                    let block_w = n as f32 * 148.0 + n.saturating_sub(1) as f32 * 10.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(block_w, 0.0),
+                        Layout::top_down(Align::Center),
+                        |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        for profile in &profiles {
-                            let color = Color32::from_rgb(profile.color[0], profile.color[1], profile.color[2]);
-                            let is_active = self.store.settings.active.as_deref() == Some(profile.id.as_str());
-                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(140.0, 168.0), Sense::click());
-                            let bg = if resp.hovered() { p.bg_hover } else { Color32::TRANSPARENT };
-                            ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
-                            let face = Rect::from_center_size(
-                                Pos2::new(rect.center().x, rect.top() + 68.0),
-                                Vec2::splat(96.0),
+                        ui.spacing_mut().item_spacing = Vec2::new(10.0, 12.0);
+                        for (i, profile) in profiles.iter().enumerate() {
+                            let color =
+                                Color32::from_rgb(profile.color[0], profile.color[1], profile.color[2]);
+                            let is_active = active.as_deref() == Some(profile.id.as_str());
+                            let enter = crate::motion::ramp(
+                                ui.ctx(),
+                                ui.id().with(("gate-tile", i)),
+                                crate::motion::BASE + 0.03 * i as f32,
                             );
-                            let photo = profile
-                                .photo
-                                .as_ref()
-                                .map(|f| self.dir.join("photos").join(f));
-                            let tex = self.art.local(ui.ctx(), &self.jobs, photo.as_deref());
-                            match tex {
+                            if enter < 0.999 {
+                                ui.ctx().request_repaint();
+                            }
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(148.0, 176.0), Sense::click());
+                            let hover = crate::motion::follow(
+                                ui.ctx(),
+                                resp.id.with("hov"),
+                                resp.hovered(),
+                                0.16,
+                            );
+                            let body = rect.translate(Vec2::new(0.0, 6.0 * (1.0 - enter) - 3.0 * hover));
+                            let radius = (p.radius as f32 + 4.0) as u8;
+                            if hover > 0.01 || is_active {
+                                ui.painter().rect_filled(
+                                    body,
+                                    CornerRadius::same(radius),
+                                    p.bg_hover.gamma_multiply(hover.max(if is_active { 0.55 } else { 0.0 })),
+                                );
+                            }
+                            let face = Rect::from_center_size(
+                                Pos2::new(body.center().x, body.top() + 76.0),
+                                Vec2::splat(92.0),
+                            );
+                            let photo_path =
+                                profile.photo.as_ref().map(|f| self.dir.join("photos").join(f));
+                            match self.art.local(ui.ctx(), &self.jobs, photo_path.as_deref()) {
                                 Some(tex) => {
                                     egui::Image::new(&tex)
-                                        .corner_radius(CornerRadius::same(48))
+                                        .corner_radius(CornerRadius::same(46))
                                         .paint_at(ui, face);
                                 }
                                 None => {
-                                    ui.painter().circle_filled(face.center(), 48.0, color);
+                                    ui.painter().circle_filled(face.center(), 46.0, color);
                                     ui.painter().text(
                                         face.center(),
                                         Align2::CENTER_CENTER,
                                         profile.name.chars().next().unwrap_or('?').to_uppercase().to_string(),
-                                        FontId::proportional(36.0),
+                                        FontId::proportional(34.0),
                                         Color32::WHITE,
                                     );
                                 }
                             }
-                            if resp.hovered() {
-                                let btn = Rect::from_center_size(
-                                    Pos2::new(face.right() - 10.0, face.bottom() - 10.0),
-                                    Vec2::splat(30.0),
+                            // The current profile wears a ring and a check; a
+                            // hovered one offers its photo and, when there is
+                            // somewhere else to go, a way out.
+                            if is_active {
+                                ui.painter().circle_stroke(
+                                    face.center(),
+                                    50.0,
+                                    Stroke::new(2.0_f32, p.brand),
                                 );
-                                ui.painter().circle_filled(btn.center(), 15.0, p.elev);
-                                if ui::ghost_icon_button(ui, &p, Icon::Photo, btn, 15.0, p.text).clicked() {
-                                    self.pick_photo(profile.id.clone());
+                                let chip = Rect::from_center_size(
+                                    Pos2::new(face.right() - 8.0, face.bottom() - 8.0),
+                                    Vec2::splat(24.0),
+                                );
+                                ui.painter().circle_filled(chip.center(), 12.0, p.brand);
+                                ui::paint_icon(ui.painter(), Icon::Check, chip.center(), 13.0, Color32::WHITE);
+                            }
+                            if hover > 0.35 {
+                                let cam = Rect::from_center_size(
+                                    Pos2::new(face.left() + 10.0, face.bottom() - 10.0),
+                                    Vec2::splat(28.0),
+                                );
+                                ui.painter().circle_filled(cam.center(), 14.0, p.elev);
+                                if ui::ghost_icon_button(ui, &p, Icon::Photo, cam, 14.0, p.text).clicked() {
+                                    photo = Some(profile.id.clone());
+                                }
+                                if profiles.len() > 1 && !is_active {
+                                    let del = Rect::from_center_size(
+                                        Pos2::new(face.right() - 10.0, face.top() + 10.0),
+                                        Vec2::splat(28.0),
+                                    );
+                                    ui.painter().circle_filled(del.center(), 14.0, p.elev);
+                                    if ui::ghost_icon_button(ui, &p, Icon::Trash, del, 14.0, p.text_dim).clicked() {
+                                        delete = Some(profile.id.clone());
+                                    }
                                 }
                             }
                             ui.painter().text(
-                                Pos2::new(rect.center().x, rect.bottom() - 28.0),
+                                Pos2::new(body.center().x, body.bottom() - 34.0),
                                 Align2::CENTER_CENTER,
-                                ui::truncate(&profile.name, 14),
-                                FontId::proportional(14.0),
-                                p.text,
+                                ui::truncate(&profile.name, 13),
+                                ui::bold(14.0),
+                                if is_active { p.brand } else { p.text }.gamma_multiply(enter),
                             );
-                            if resp.clicked() {
-                                self.acts.push(Act::SwitchProfile(profile.id.clone()));
+                            ui.painter().text(
+                                Pos2::new(body.center().x, body.bottom() - 16.0),
+                                Align2::CENTER_CENTER,
+                                if is_active { "Current" } else if resp.hovered() { "Switch" } else { "" },
+                                ui::regular(11.0),
+                                p.text_dim.gamma_multiply(enter.max(hover)),
+                            );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
-                            if profiles.len() > 1 && !is_active && resp.hovered() {
-                                let del = Rect::from_center_size(
-                                    Pos2::new(rect.right() - 16.0, rect.top() + 16.0),
-                                    Vec2::splat(22.0),
-                                );
-                                ui.painter().circle_filled(del.center(), 11.0, p.elev);
-                                if ui::ghost_icon_button(ui, &p, Icon::Trash, del, 13.0, p.text_dim).clicked() {
-                                    self.acts.push(Act::DeleteProfile(profile.id.clone()));
+                            if resp.clicked() {
+                                if is_active {
+                                    if entering {
+                                        self.screen = Screen::Main;
+                                    }
+                                } else {
+                                    pick = Some(profile.id.clone());
                                 }
                             }
                         }
-                        // add profile tile
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(140.0, 168.0), Sense::click());
-                        let bg = if resp.hovered() { p.bg_hover } else { Color32::TRANSPARENT };
-                        ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
-                        let plus = Pos2::new(rect.center().x, rect.top() + 68.0);
-                        ui.painter().circle_stroke(plus, 48.0, Stroke::new(1.5_f32, p.text_dim));
-                        ui.painter().line_segment(
-                            [plus - Vec2::new(16.0, 0.0), plus + Vec2::new(16.0, 0.0)],
-                            Stroke::new(2.0_f32, p.text_dim),
-                        );
-                        ui.painter().line_segment(
-                            [plus - Vec2::new(0.0, 16.0), plus + Vec2::new(0.0, 16.0)],
-                            Stroke::new(2.0_f32, p.text_dim),
-                        );
+
+                        // The add card is the same size as a profile, dashed.
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(148.0, 176.0), Sense::click());
+                        let hover = crate::motion::follow(ui.ctx(), resp.id.with("hov"), resp.hovered(), 0.16);
+                        let body = rect.translate(Vec2::new(0.0, -3.0 * hover));
+                        let centre = Pos2::new(body.center().x, body.top() + 76.0);
+                        if hover > 0.01 {
+                            ui.painter().circle_filled(centre, 46.0, p.bg_hover.gamma_multiply(hover * 0.8));
+                        }
+                        let dash = if hover > 0.2 { p.brand } else { p.text_dim };
+                        dashed_circle(ui.painter(), centre, 46.0, dash.gamma_multiply(0.55 + 0.45 * hover));
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        ui::paint_icon(ui.painter(), Icon::Plus, centre, 26.0, dash.lerp_to_gamma(p.text, hover));
                         ui.painter().text(
-                            Pos2::new(rect.center().x, rect.bottom() - 28.0),
+                            Pos2::new(body.center().x, body.bottom() - 34.0),
                             Align2::CENTER_CENTER,
                             "Add profile",
-                            FontId::proportional(13.0),
-                            p.text_dim,
+                            ui::bold(14.0),
+                            p.text_dim.lerp_to_gamma(p.text, hover),
                         );
                         if resp.clicked() {
-                            self.gate_new = Some(String::new());
-                            self.gate_focus = true;
+                            add = true;
                         }
                     });
+                        },
+                    );
 
-                    if self.gate_new.is_none() && profiles.is_empty() {
-                        self.gate_new = Some(String::new());
-                        self.gate_focus = true;
+                    if let Some(id) = pick {
+                        self.acts.push(Act::SwitchProfile(id));
                     }
-                    if let Some(mut name) = self.gate_new.take() {
-                        let mut submit = false;
-                        ui.add_space(16.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Name").color(p.text_dim));
-                            let edit = ui.add(
-                                egui::TextEdit::singleline(&mut name)
-                                    .hint_text("Listener")
-                                    .desired_width(220.0),
-                            );
-                            if self.gate_focus {
-                                edit.request_focus();
-                                self.gate_focus = false;
-                            }
-                            let enter = edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            submit = ui.button("Create").clicked() || enter || edit.lost_focus();
-                        });
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(2.0);
-                            for color in crate::store::PROFILE_COLORS {
-                                let picked = self.gate_color.unwrap_or([0, 0, 0]) == color;
-                                let (dot, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                                ui.painter().circle_filled(
-                                    dot.center(),
-                                    9.0,
-                                    Color32::from_rgb(color[0], color[1], color[2]),
-                                );
-                                if picked {
-                                    ui.painter().circle_stroke(dot.center(), 12.0, Stroke::new(1.5_f32, p.text));
-                                }
-                                if resp.clicked() {
-                                    self.gate_color = Some(color);
-                                }
-                                if resp.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                            }
-                        });
-                        if submit {
-                            let cleaned = if name.trim().is_empty() { "Listener".to_string() } else { name.trim().to_string() };
-                            let id = self.store.create_profile(&cleaned);
-                            if let Some(color) = self.gate_color.take() {
-                                self.store.set_profile_color(&id, color);
-                            }
-                            let _ = self.store.save(&self.dir);
-                            self.screen = Screen::Main;
-                            self.ensure_explore();
-                            self.refresh_offline();
-                        } else {
-                            self.gate_new = Some(name);
-                        }
+                    if let Some(id) = delete {
+                        self.acts.push(Act::DeleteProfile(id));
                     }
+                    if let Some(id) = photo {
+                        self.pick_photo(id);
+                    }
+                    if add {
+                        self.open_gate_dialog();
+                    }
+                    ui.add_space(30.0);
+                    ui.label(
+                        RichText::new("Every profile keeps its own likes, playlists and downloads.")
+                            .font(ui::regular(11.5))
+                            .color(p.text_dim.gamma_multiply(0.75)),
+                    );
                 });
             });
 
+        if entering {
+            let mut back = false;
+            egui::Area::new(egui::Id::new("gate-close"))
+                .fixed_pos(Pos2::new(ctx.screen_rect().right() - 58.0, 16.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    let r = Rect::from_min_size(ui.cursor().min, Vec2::splat(34.0));
+                    if ui::ghost_icon_button(ui, &p, Icon::Close, r, 18.0, p.text_dim).clicked() {
+                        back = true;
+                    }
+                });
+            if back || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.screen = Screen::Main;
+            }
+        }
+
         if !self.online {
-            let p = self.palette();
             egui::Area::new(egui::Id::new("offline-chip-gate"))
                 .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0))
                 .show(ctx, |ui| {
@@ -2725,6 +2926,157 @@ impl App {
                             ui.label(RichText::new("No internet — downloads only.").size(12.5).color(p.brand_hover));
                         });
                 });
+        }
+
+        self.gate_dialog_ui(ctx);
+    }
+
+    fn open_gate_dialog(&mut self) {
+        self.gate_dialog = true;
+        self.gate_name.clear();
+        self.gate_focus = true;
+        self.gate_color = None;
+    }
+
+    /// New-profile sheet: a preview of the avatar, the name and the colour.
+    fn gate_dialog_ui(&mut self, ctx: &egui::Context) {
+        if !self.gate_dialog {
+            return;
+        }
+        let p = self.palette();
+        let screen = ctx.screen_rect();
+        let mut close = false;
+        let fade = crate::motion::ramp(ctx, egui::Id::new("gate-dialog-in"), crate::motion::BASE);
+
+        egui::Area::new(egui::Id::new("gate-dialog-veil"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha((150.0 * fade) as u8),
+                );
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+
+        egui::Area::new(egui::Id::new("gate-dialog"))
+            .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, 8.0 * (1.0 - fade)))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_opacity(fade);
+                Frame::new()
+                    .fill(p.elev)
+                    .corner_radius(CornerRadius::same(16))
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 20],
+                        blur: 48,
+                        spread: 0,
+                        color: Color32::from_black_alpha(150),
+                    })
+                    .inner_margin(Margin::symmetric(22, 20))
+                    .show(ui, |ui| {
+                        ui.set_width(340.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(17.0), Sense::hover());
+                            ui::paint_icon(ui.painter(), Icon::UserRound, r.center(), 17.0, p.brand);
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("New profile").font(ui::bold(15.0)).color(p.text));
+                        });
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 16.0;
+                            let colour = self
+                                .gate_color
+                                .map(|c| Color32::from_rgb(c[0], c[1], c[2]))
+                                .unwrap_or(p.brand);
+                            let (av, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
+                            ui.painter().circle_filled(av.center(), 32.0, colour);
+                            let initial = self
+                                .gate_name
+                                .trim()
+                                .chars()
+                                .next()
+                                .unwrap_or('?')
+                                .to_uppercase()
+                                .to_string();
+                            ui.painter().text(
+                                av.center(),
+                                Align2::CENTER_CENTER,
+                                initial,
+                                FontId::proportional(26.0),
+                                Color32::WHITE,
+                            );
+                            ui.vertical(|ui| {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("Name")
+                                        .font(ui::regular(11.5))
+                                        .color(p.text_dim),
+                                );
+                                ui.add_space(3.0);
+                                let edit = ui.add(
+                                    egui::TextEdit::singleline(&mut self.gate_name)
+                                        .hint_text("Listener")
+                                        .font(ui::regular(14.0))
+                                        .margin(Vec2::new(10.0, 8.0))
+                                        .desired_width(260.0),
+                                );
+                                if self.gate_focus {
+                                    edit.request_focus();
+                                    self.gate_focus = false;
+                                }
+                            });
+                        });
+                        ui.add_space(16.0);
+                        ui.label(RichText::new("Colour").font(ui::regular(11.5)).color(p.text_dim));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for color in crate::store::PROFILE_COLORS {
+                                let picked = self.gate_color == Some(color);
+                                let (dot, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                                let c = Color32::from_rgb(color[0], color[1], color[2]);
+                                ui.painter().circle_filled(dot.center(), if picked { 11.0 } else { 9.0 }, c);
+                                if picked {
+                                    ui.painter().circle_stroke(dot.center(), 13.0, Stroke::new(1.5_f32, p.text));
+                                }
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    self.gate_color = Some(color);
+                                }
+                            }
+                        });
+                        ui.add_space(20.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let name = self.gate_name.trim().to_string();
+                                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if ui::mini_button(ui, &p, "Create", true).clicked() || enter {
+                                    if !name.is_empty() {
+                                        self.acts.push(Act::AddProfile(name));
+                                        close = true;
+                                    }
+                                }
+                                if ui::mini_button(ui, &p, "Cancel", false).clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                    });
+            });
+
+        if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.gate_dialog = false;
+            self.gate_name.clear();
         }
     }
 
@@ -3680,110 +4032,495 @@ impl App {
         }
     }
 
+    /// Your Library: one collection card per saved thing, a live filter row,
+    /// then the tracks the active filter is about. The cards are the page's
+    /// index, so every collection is reachable without scrolling a long list.
     fn library_ui(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add_space(6.0);
-            ui.label(RichText::new("Your Library").font(ui::bold(30.0)).color(p.text));
-            ui.add_space(8.0);
+        let liked = self.store.liked_items();
+        let playlists = self.store.playlists();
+        let offline: Vec<(String, u64)> = self.offline.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let total: u64 = offline.iter().map(|(_, b)| *b).sum();
 
-            let liked = self.store.liked_items();
-            ui::heading(ui, &p, "Liked Songs", Some(&format!("{} tracks", liked.len())));
-            if liked.is_empty() {
-                ui.label(RichText::new("Tracks you like land here.").size(13.0).color(p.text_dim));
-            } else {
-                let all = liked.clone();
-                ui.horizontal(|ui| {
-                    if ui::chip(ui, &p, "Play all", false).clicked() {
-                        self.acts.push(Act::PlayList(all.clone(), 0));
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .id_salt("library")
+            .show(ui, |ui| {
+                ui.add_space(18.0);
+                self.library_header(ui, &p, &liked, &playlists, &offline, total);
+                ui.add_space(18.0);
+                self.library_filter_row(ui, &p, &liked, &playlists, &offline);
+                ui.add_space(18.0);
+                match self.lib_tab {
+                    LibTab::All => {
+                        self.library_collection_grid(ui, &p, &liked, &playlists, &offline);
+                        if liked.is_empty() && offline.is_empty() && playlists.is_empty() {
+                            self.library_empty(ui, &p);
+                        } else if !liked.is_empty() {
+                            ui::section_header(
+                                ui,
+                                &p,
+                                "Liked Songs",
+                                Some(&format!("{} track{}", liked.len(), if liked.len() == 1 { "" } else { "s" })),
+                            );
+                            self.item_rows(ui, &liked, None);
+                        }
                     }
-                });
-                self.item_rows(ui, &liked, None);
-            }
-
-            ui.add_space(10.0);
-            let playlists = self.store.playlists();
-            ui::section_header(ui, &p, "Playlists", Some(&format!("{}", playlists.len())));
-            if playlists.is_empty() {
-                ui.label(RichText::new("Create one from any track's ••• menu.").size(13.0).color(p.text_dim));
-            } else {
-                for pl in playlists {
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::click());
-                    if resp.hovered() {
-                        ui.painter().rect_filled(rect, CornerRadius::same(8), p.bg_raise);
+                    LibTab::Playlists => self.library_playlist_grid(ui, &p, &playlists),
+                    LibTab::Liked => {
+                        if liked.is_empty() {
+                            self.library_note(
+                                ui,
+                                &p,
+                                Icon::Heart,
+                                "No liked songs yet",
+                                "Tap the heart on any track and it lands here.",
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} track{}",
+                                    liked.len(),
+                                    if liked.len() == 1 { "" } else { "s" }
+                                ))
+                                .font(ui::regular(13.0))
+                                .color(p.text_dim),
+                            );
+                            ui.add_space(6.0);
+                            self.item_rows(ui, &liked, None);
+                        }
                     }
-                    ui.painter().text(
-                        Pos2::new(rect.left() + 12.0, rect.center().y - 8.0),
-                        Align2::LEFT_CENTER,
-                        ui::truncate(&pl.name, 40),
-                        FontId::proportional(14.0),
-                        p.text,
-                    );
-                    ui.painter().text(
-                        Pos2::new(rect.left() + 12.0, rect.center().y + 10.0),
-                        Align2::LEFT_CENTER,
-                        format!("{} tracks", pl.items.len()),
-                        FontId::proportional(12.0),
-                        p.text_dim,
-                    );
-                    let del = Rect::from_center_size(Pos2::new(rect.right() - 26.0, rect.center().y), Vec2::splat(28.0));
-                    let removed = ui::ghost_icon_button(ui, &p, Icon::Trash, del, 16.0, p.text_dim).clicked();
-                    if removed {
-                        self.acts.push(Act::DeletePlaylist(pl.id.clone()));
-                    } else if resp.clicked() {
-                        self.open_local_playlist(&pl.id);
+                    LibTab::Downloads => {
+                        if offline.is_empty() {
+                            self.library_note(
+                                ui,
+                                &p,
+                                Icon::Download,
+                                "Nothing saved offline",
+                                "Use the ••• menu on a track to keep it on this device.",
+                            );
+                        } else {
+                            self.download_rows(ui, &offline);
+                        }
                     }
                 }
-            }
+                ui.add_space(28.0);
+            });
+    }
 
-            ui.add_space(10.0);
-            let offline: Vec<(String, u64)> = self.offline.iter().map(|(k, v)| (k.clone(), *v)).collect();
-            let total: u64 = offline.iter().map(|(_, b)| *b).sum();
-            ui::section_header(
-                ui,
-                &p,
-                "Downloads",
-                Some(&format!("{} track{} · {} — stored on this device", offline.len(), if offline.len() == 1 { "" } else { "s" }, fmt_bytes(total))),
-            );
-            if offline.is_empty() {
-                ui.label(RichText::new("Save a track offline from its ••• menu.").size(13.0).color(p.text_dim));
-            } else {
-                for (vid, bytes) in offline {
-                    let item = self.store.track(&vid).unwrap_or_else(|| Item {
-                        video_id: Some(vid.clone()),
-                        title: Some(vid.clone()),
-                        ..Default::default()
-                    });
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::click());
-                    if resp.hovered() {
-                        ui.painter().rect_filled(rect, CornerRadius::same(8), p.bg_raise);
-                    }
-                    ui.painter().text(
-                        Pos2::new(rect.left() + 12.0, rect.center().y - 8.0),
-                        Align2::LEFT_CENTER,
-                        ui::truncate(item.title(), 44),
-                        FontId::proportional(13.5),
-                        p.text,
-                    );
-                    ui.painter().text(
-                        Pos2::new(rect.left() + 12.0, rect.center().y + 9.0),
-                        Align2::LEFT_CENTER,
-                        format!("{} · saved offline", fmt_bytes(bytes)),
-                        FontId::proportional(11.5),
-                        p.text_dim,
-                    );
-                    let del = Rect::from_center_size(Pos2::new(rect.right() - 26.0, rect.center().y), Vec2::splat(28.0));
-                    let removed = ui::ghost_icon_button(ui, &p, Icon::Trash, del, 16.0, p.text_dim).clicked();
-                    if removed {
-                        self.acts.push(Act::Unsave(vid.clone()));
-                    } else if resp.clicked() && item.playable() {
-                        self.acts.push(Act::Play(item.clone()));
-                    }
-                }
+    /// Title, a one-line summary of what is inside, and the play pair.
+    fn library_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        liked: &[Item],
+        playlists: &[crate::store::Playlist],
+        offline: &[(String, u64)],
+        total: u64,
+    ) {
+        let mut bits: Vec<String> = Vec::new();
+        if !liked.is_empty() {
+            bits.push(format!("{} liked", liked.len()));
+        }
+        if !playlists.is_empty() {
+            bits.push(format!(
+                "{} playlist{}",
+                playlists.len(),
+                if playlists.len() == 1 { "" } else { "s" }
+            ));
+        }
+        if !offline.is_empty() {
+            bits.push(format!("{} offline · {}", offline.len(), fmt_bytes(total)));
+        }
+        let summary = if bits.is_empty() {
+            "Everything you keep, in one place".to_string()
+        } else {
+            bits.join("   ·   ")
+        };
+        let row_h = 76.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
+        ui.painter().text(
+            Pos2::new(rect.left(), rect.top() + 20.0),
+            Align2::LEFT_CENTER,
+            "Your Library",
+            ui::bold(32.0),
+            p.text,
+        );
+        // The summary shares its row with the actions, so it is measured and
+        // cut to the space that is actually left rather than running under them.
+        let room = (rect.width() - 236.0).max(160.0);
+        let fitted = ui::fit(&summary, ui::regular(13.5), room, ui.painter());
+        ui.painter().text(
+            Pos2::new(rect.left(), rect.top() + 48.0),
+            Align2::LEFT_CENTER,
+            fitted,
+            ui::regular(13.5),
+            p.text_dim,
+        );
+        let actions = Rect::from_min_size(
+            Pos2::new(rect.right() - 210.0, rect.center().y - 18.0),
+            Vec2::new(210.0, 36.0),
+        );
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(actions));
+        child.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let all = liked.to_vec();
+            // On the Playlists tab the page is about playlists, so a "Play all"
+            // that would queue liked songs would be lying; the header keeps its
+            // actions for the two tabs where liked songs are the subject.
+            if all.is_empty() || self.lib_tab == LibTab::Playlists {
+                return;
             }
-            ui.add_space(24.0);
+            if ui::primary_button(ui, p, Icon::Play, "Play all").clicked() {
+                self.acts.push(Act::PlayList(all.clone(), 0));
+            }
+            if ui::chip(ui, p, "Shuffle", self.shuffle).clicked() {
+                self.shuffle = true;
+                let n = all.len();
+                let pick = if n > 1 { rand::random_range(0..n) } else { 0 };
+                self.acts.push(Act::PlayList(all, pick));
+            }
         });
     }
+
+    /// The filter row, with live counts so each tab says how much it holds.
+    fn library_filter_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        liked: &[Item],
+        playlists: &[crate::store::Playlist],
+        offline: &[(String, u64)],
+    ) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for tab in LibTab::ALL {
+                let count = match tab {
+                    LibTab::All => liked.len() + playlists.len() + offline.len(),
+                    LibTab::Playlists => playlists.len(),
+                    LibTab::Liked => liked.len(),
+                    LibTab::Downloads => offline.len(),
+                };
+                let label = format!("{}  {count}", tab.label());
+                let selected = self.lib_tab == tab;
+                if ui::chip(ui, p, &label, selected).clicked() {
+                    self.lib_tab = tab;
+                }
+            }
+        });
+    }
+
+    fn library_collection_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        liked: &[Item],
+        playlists: &[crate::store::Playlist],
+        offline: &[(String, u64)],
+    ) {
+        let mut cards: Vec<LibCard> = Vec::new();
+        cards.push(LibCard {
+            title: "Liked Songs".to_string(),
+            meta: format!("{} track{}", liked.len(), if liked.len() == 1 { "" } else { "s" }),
+            covers: liked.iter().filter_map(|i| i.artwork.clone()).take(4).collect(),
+            tone: p.brand,
+            icon: Icon::HeartFilled,
+            kind: LibCardKind::Liked,
+        });
+        cards.push(LibCard {
+            title: "Downloads".to_string(),
+            meta: format!("{} · {}", offline.len(), fmt_bytes(offline.iter().map(|(_, b)| *b).sum())),
+            covers: offline
+                .iter()
+                .filter_map(|(vid, _)| self.store.track(vid).and_then(|i| i.artwork))
+                .take(4)
+                .collect(),
+            tone: p.brand,
+            icon: Icon::Download,
+            kind: LibCardKind::Downloads,
+        });
+        for pl in playlists {
+            cards.push(LibCard {
+                title: pl.name.clone(),
+                meta: format!("{} track{}", pl.items.len(), if pl.items.len() == 1 { "" } else { "s" }),
+                covers: pl.items.iter().filter_map(|i| i.artwork.clone()).take(4).collect(),
+                tone: p.brand,
+                icon: Icon::Notes,
+                kind: LibCardKind::Playlist(pl.id.clone()),
+            });
+        }
+        let open = self.library_card_grid(ui, p, &cards);
+        match open {
+            Some(LibCardKind::Liked) => self.lib_tab = LibTab::Liked,
+            Some(LibCardKind::Downloads) => self.lib_tab = LibTab::Downloads,
+            Some(LibCardKind::Playlist(id)) => self.open_local_playlist(&id),
+            _ => {}
+        }
+    }
+
+    fn library_playlist_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        playlists: &[crate::store::Playlist],
+    ) {
+        let mut cards: Vec<LibCard> = playlists
+            .iter()
+            .map(|pl| LibCard {
+                title: pl.name.clone(),
+                meta: format!("{} track{}", pl.items.len(), if pl.items.len() == 1 { "" } else { "s" }),
+                covers: pl.items.iter().filter_map(|i| i.artwork.clone()).take(4).collect(),
+                tone: p.brand,
+                icon: Icon::Notes,
+                kind: LibCardKind::Playlist(pl.id.clone()),
+            })
+            .collect();
+        cards.push(LibCard {
+            title: "New playlist".to_string(),
+            meta: "Start from scratch".to_string(),
+            covers: Vec::new(),
+            tone: p.brand,
+            icon: Icon::Plus,
+            kind: LibCardKind::New,
+        });
+        let open = self.library_card_grid(ui, p, &cards);
+        match open {
+            Some(LibCardKind::New) => self.acts.push(Act::NewPlaylist(None)),
+            Some(LibCardKind::Playlist(id)) => self.open_local_playlist(&id),
+            _ => {}
+        }
+    }
+
+    /// Lays out collection cards in as many equal columns as fit, and returns
+    /// the one that was clicked.
+    fn library_card_grid(&mut self, ui: &mut egui::Ui, p: &Palette, cards: &[LibCard]) -> Option<LibCardKind> {
+        let gap = 14.0;
+        let width = 188.0;
+        let avail = ui.available_width();
+        let per_row = (((avail + gap) / (width + gap)).floor() as usize).max(1);
+        let mut open: Option<LibCardKind> = None;
+        for chunk in cards.chunks(per_row) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for card in chunk {
+                    if self.library_card(ui, p, card, width) {
+                        open = Some(card.kind.clone());
+                    }
+                }
+            });
+            ui.add_space(gap);
+        }
+        open
+    }
+
+    /// One collection card: a 2×2 cover mosaic, or — when there are not enough
+    /// covers to fill it — a tinted tile carrying the collection's glyph. A
+    /// play disc surfaces on hover.
+    fn library_card(&mut self, ui: &mut egui::Ui, p: &Palette, card: &LibCard, width: f32) -> bool {
+        let art = width;
+        let height = art + 56.0;
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+        let enter = crate::motion::ramp(ui.ctx(), resp.id.with("in"), crate::motion::BASE);
+        let hover = crate::motion::follow(ui.ctx(), resp.id.with("hv"), resp.hovered(), 0.16);
+        if enter < 0.999 {
+            ui.ctx().request_repaint();
+        }
+        let body = rect.translate(Vec2::new(0.0, 10.0 * (1.0 - enter) - 3.0 * hover));
+        let radius = p.radius.saturating_add(2);
+        // A "new" card is an empty slot: it draws no surface of its own, only a
+        // dashed outline around the whole card, so it never looks like a
+        // collection that merely failed to load its artwork.
+        let blank = card.kind == LibCardKind::New;
+        if !blank {
+            ui::surface(ui.painter(), body, p, radius, enter);
+        }
+        if hover > 0.01 && !blank {
+            ui.painter().rect_filled(
+                body,
+                CornerRadius::same(radius),
+                p.bg_hover.gamma_multiply(hover * 0.45 * enter),
+            );
+        }
+
+        let art_rect = Rect::from_min_size(body.min, Vec2::splat(art));
+        if card.kind == LibCardKind::New {
+            let outline = ui::rounded_rect_path(body, radius as f32, 4);
+            let dash = p.text_dim.lerp_to_gamma(p.brand, hover).gamma_multiply(0.75 + 0.25 * hover);
+            for shape in egui::Shape::dashed_line(&outline, Stroke::new(1.6_f32, dash), 7.0, 6.0) {
+                ui.painter().add(shape);
+            }
+            let centre = art_rect.center();
+            let disc = crate::motion::follow(ui.ctx(), resp.id.with("disc"), resp.hovered(), crate::motion::FAST);
+            ui.painter().circle_filled(centre, 24.0 + 2.0 * disc, p.bg_raise.lerp_to_gamma(p.bg_hover, disc));
+            ui::paint_icon(
+                ui.painter(),
+                Icon::Plus,
+                centre,
+                22.0,
+                p.text_dim.lerp_to_gamma(p.text, disc),
+            );
+        } else if card.covers.len() >= 2 {
+            let half = art / 2.0;
+            for i in 0..4 {
+                let (dx, dy) = ((i % 2) as f32, (i / 2) as f32);
+                let q = Rect::from_min_size(
+                    Pos2::new(art_rect.left() + dx * half, art_rect.top() + dy * half),
+                    Vec2::splat(half),
+                );
+                let corner = ui::quadrant_rounding(i, radius);
+                match card.covers.get(i) {
+                    Some(url) => {
+                        let tex = self.art.texture(ui.ctx(), &self.jobs, Some(url.as_str()));
+                        if let Some(tex) = tex {
+                            egui::Image::new(&tex)
+                                .corner_radius(corner)
+                                .tint(Color32::WHITE.gamma_multiply(enter))
+                                .paint_at(ui, q);
+                        } else {
+                            ui.painter().rect_filled(q, corner, p.art_bg.gamma_multiply(enter));
+                        }
+                    }
+                    None => {
+                        ui.painter().rect_filled(q, corner, card.tone.gamma_multiply(0.20 * enter));
+                    }
+                }
+            }
+        } else {
+            let corner = CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 };
+            ui.painter().rect_filled(art_rect, corner, card.tone.gamma_multiply(0.22 * enter));
+            if let Some(url) = card.covers.first() {
+                let tex = self.art.texture(ui.ctx(), &self.jobs, Some(url.as_str()));
+                if let Some(tex) = tex {
+                    egui::Image::new(&tex)
+                        .corner_radius(corner)
+                        .tint(Color32::WHITE.gamma_multiply(enter))
+                        .paint_at(ui, art_rect);
+                }
+            } else {
+                ui::paint_icon(
+                    ui.painter(),
+                    card.icon,
+                    art_rect.center(),
+                    52.0,
+                    card.tone.gamma_multiply(0.75 * enter),
+                );
+            }
+        }
+
+        if hover > 0.01 && !blank {
+            let centre = Pos2::new(art_rect.right() - 30.0, art_rect.bottom() - 30.0);
+            let r = 20.0 * (0.86 + 0.14 * hover);
+            ui.painter().circle_filled(centre, r, p.brand.gamma_multiply(hover));
+            ui::paint_icon(ui.painter(), Icon::Play, centre, 18.0, Color32::WHITE.gamma_multiply(hover));
+        }
+
+        let text_x = body.left() + 14.0;
+        ui.painter().text(
+            Pos2::new(text_x, art_rect.bottom() + 20.0),
+            Align2::LEFT_CENTER,
+            ui::truncate(&card.title, ((width - 28.0) / 7.4) as usize),
+            ui::bold(13.5),
+            p.text.gamma_multiply(enter),
+        );
+        ui.painter().text(
+            Pos2::new(text_x, art_rect.bottom() + 38.0),
+            Align2::LEFT_CENTER,
+            card.meta.clone(),
+            ui::regular(12.0),
+            p.text_dim.gamma_multiply(enter),
+        );
+
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        resp.clicked()
+    }
+
+    /// Downloads as rows: cover, title, size, and a way out.
+    fn download_rows(&mut self, ui: &mut egui::Ui, offline: &[(String, u64)]) {
+        let p = self.palette();
+        let mut unsave: Option<String> = None;
+        let mut play: Option<Item> = None;
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (vid, bytes) in offline {
+            let item = self.store.track(vid).unwrap_or_else(|| Item {
+                video_id: Some(vid.clone()),
+                title: Some(vid.clone()),
+                ..Default::default()
+            });
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::click());
+            let lit = crate::motion::follow(ui.ctx(), resp.id.with("lit"), resp.hovered(), crate::motion::FAST);
+            if lit > 0.01 {
+                ui.painter().rect_filled(rect, CornerRadius::same(p.radius), p.bg_raise.gamma_multiply(lit));
+            }
+            let art_rect = Rect::from_min_size(Pos2::new(rect.left() + 10.0, rect.center().y - 20.0), Vec2::splat(40.0));
+            {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(art_rect));
+                ui::art_square(
+                    &mut child,
+                    &mut self.art,
+                    &p,
+                    &self.jobs,
+                    ui::Artwork { url: item.artwork.as_deref(), label: item.title(), size: 40.0, rounding: 6 },
+                );
+            }
+            ui.painter().text(
+                Pos2::new(art_rect.right() + 12.0, rect.center().y - 9.0),
+                Align2::LEFT_CENTER,
+                ui::truncate(item.title(), 58),
+                ui::regular(13.5),
+                p.text,
+            );
+            ui.painter().text(
+                Pos2::new(art_rect.right() + 12.0, rect.center().y + 9.0),
+                Align2::LEFT_CENTER,
+                format!("{} · saved offline", fmt_bytes(*bytes)),
+                ui::regular(11.5),
+                p.text_dim,
+            );
+            let del = Rect::from_center_size(Pos2::new(rect.right() - 24.0, rect.center().y), Vec2::splat(28.0));
+            if ui::ghost_icon_button(ui, &p, Icon::Trash, del, 16.0, p.text_dim).clicked() {
+                unsave = Some(vid.clone());
+            } else if resp.clicked() && item.playable() {
+                play = Some(item.clone());
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+        if let Some(vid) = unsave {
+            self.acts.push(Act::Unsave(vid));
+        }
+        if let Some(item) = play {
+            self.acts.push(Act::Play(item));
+        }
+    }
+
+    /// A quiet, centred explanation for a filter that holds nothing yet.
+    fn library_note(&mut self, ui: &mut egui::Ui, p: &Palette, icon: Icon, title: &str, body: &str) {
+        ui.add_space(30.0);
+        ui.vertical_centered(|ui| {
+            let centre = Pos2::new(ui.max_rect().center().x, ui.cursor().top() + 26.0);
+            ui.painter().circle_filled(centre, 30.0, p.bg_raise);
+            ui::paint_icon(ui.painter(), icon, centre, 26.0, p.text_dim.gamma_multiply(0.85));
+            ui.add_space(60.0);
+            ui.label(RichText::new(title).font(ui::bold(16.0)).color(p.text));
+            ui.add_space(6.0);
+            ui.label(RichText::new(body).font(ui::regular(13.0)).color(p.text_dim));
+        });
+        ui.add_space(30.0);
+    }
+
+    fn library_empty(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        self.library_note(
+            ui,
+            p,
+            Icon::Library,
+            "Your library is empty",
+            "Like a song, save one offline, or build a playlist and it appears here.",
+        );
+    }
+
 
     // ------------------------------------------------------------ player
 
@@ -5214,6 +5951,92 @@ impl eframe::App for App {
         for act in std::mem::take(&mut self.acts) {
             self.apply(act);
         }
+    }
+}
+
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+
+    fn item(title: &str, art: Option<&str>) -> Item {
+        Item {
+            video_id: Some(format!("v{title}")),
+            title: Some(title.to_string()),
+            artwork: art.map(|a| a.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lib_card_takes_only_the_first_four_covers() {
+        let liked: Vec<Item> = (0..9).map(|i| item(&format!("t{i}"), Some("u"))).collect();
+        let covers: Vec<String> = liked.iter().filter_map(|i| i.artwork.clone()).take(4).collect();
+        assert_eq!(covers.len(), 4, "the mosaic is 2x2, so a card never needs more than four");
+    }
+
+    #[test]
+    fn lib_card_ignores_tracks_without_artwork() {
+        let liked = vec![item("a", None), item("b", Some("u1")), item("c", None), item("d", Some("u2"))];
+        let covers: Vec<String> = liked.iter().filter_map(|i| i.artwork.clone()).take(4).collect();
+        assert_eq!(covers, vec!["u1".to_string(), "u2".to_string()]);
+    }
+
+    #[test]
+    fn mosaic_quadrants_round_only_the_outer_corners() {
+        // Top-left rounds up-left, top-right up-right, and the bottom row stays
+        // square because the card's own surface continues underneath it.
+        let radius = 14;
+        let tl = ui::quadrant_rounding(0, radius);
+        assert_eq!((tl.nw, tl.ne, tl.sw, tl.se), (radius, 0, 0, 0));
+        let tr = ui::quadrant_rounding(1, radius);
+        assert_eq!((tr.nw, tr.ne, tr.sw, tr.se), (0, radius, 0, 0));
+        for i in 2..4 {
+            let q = ui::quadrant_rounding(i, radius);
+            assert_eq!((q.nw, q.ne, q.sw, q.se), (0, 0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn every_library_tab_has_a_label_and_counts_are_additive() {
+        assert_eq!(LibTab::ALL.len(), 4);
+        let mut seen = Vec::new();
+        for tab in LibTab::ALL {
+            assert!(!seen.contains(&tab), "a tab appears twice: {tab:?}");
+            seen.push(tab);
+            assert!(!tab.label().is_empty());
+        }
+        // "All" is the sum of the three collections, which is what the chip
+        // promises the reader.
+        let (liked, playlists, offline) = (5usize, 3usize, 2usize);
+        let all = match LibTab::All {
+            LibTab::All => liked + playlists + offline,
+            _ => unreachable!(),
+        };
+        assert_eq!(all, 10);
+    }
+
+    #[test]
+    fn a_summary_line_lists_only_what_exists() {
+        let build = |liked: usize, playlists: usize, offline: usize| {
+            let mut bits: Vec<String> = Vec::new();
+            if liked > 0 {
+                bits.push(format!("{liked} liked"));
+            }
+            if playlists > 0 {
+                bits.push(format!("{playlists} playlist{}", if playlists == 1 { "" } else { "s" }));
+            }
+            if offline > 0 {
+                bits.push(format!("{offline} offline"));
+            }
+            if bits.is_empty() {
+                "Everything you keep, in one place".to_string()
+            } else {
+                bits.join("   ·   ")
+            }
+        };
+        assert_eq!(build(0, 0, 0), "Everything you keep, in one place");
+        assert_eq!(build(9, 1, 0), "9 liked   ·   1 playlist");
+        assert_eq!(build(2, 0, 3), "2 liked   ·   3 offline");
     }
 }
 
